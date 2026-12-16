@@ -103,6 +103,8 @@
         "scopeLabel": { "type": "string", "maxLength": 200 },
         "difficultyFilter": { "type": "string", "enum": ["all", "basic", "advanced"] },
         "durationMinutes": { "type": "number" },
+        "answerReviewMode": { "type": "string", "enum": ["hints_only", "score_only", "full_after_submit"] },
+        "revealAnswersAfterDeadline": { "type": "boolean" },
         "assignTargetType": { "type": "string", "enum": ["all", "class", "student_group", "individual"] },
         "classId": { "type": "string", "maxLength": 64 },
         "className": { "type": "string", "maxLength": 100 },
@@ -132,6 +134,21 @@
         "starsEarned": { "type": "number" },
         "timeSpentSeconds": { "type": "number" },
         "submittedAt": { "type": "string" }
+      }
+    },
+    "PublicAnnouncement": {
+      "description": "Non-PII public notice of active assignments displayed on LoginScreen",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "contestId": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 150 },
+        "subject": { "type": "string", "enum": ["math", "vietnamese", "english"] },
+        "targetLabel": { "type": "string", "maxLength": 100 },
+        "teacherName": { "type": "string", "maxLength": 100 },
+        "questionCount": { "type": "number" },
+        "durationMinutes": { "type": "number" },
+        "endDate": { "type": "string" },
+        "createdAt": { "type": "string" }
       }
     }
   },
@@ -171,6 +188,11 @@
         "entity": "ContestSubmission",
         "read": "isSignedIn()",
         "write": "isSignedIn() && request.resource.data.userId == request.auth.uid"
+      },
+      "public_announcements/{announcementId}": {
+        "entity": "PublicAnnouncement",
+        "read": "true",
+        "write": "isStaff()"
       }
     }
   }

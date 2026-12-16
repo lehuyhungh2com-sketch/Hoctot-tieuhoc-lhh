@@ -329,9 +329,9 @@ export const StaffOverviewDashboard: React.FC<StaffOverviewDashboardProps> = ({
             <ClipboardList className="w-5 h-5 text-emerald-600" />
             <ArrowRight className="w-4 h-4 text-slate-400" />
           </div>
-          <h3 className="text-sm font-bold text-slate-900">Tạo kỳ thi &amp; Giao bài linh hoạt</h3>
+          <h3 className="text-sm font-bold text-slate-900">Tạo kỳ thi &amp; Giao bài từ File / SGK</h3>
           <p className="text-xs text-slate-500 leading-relaxed">
-            Soạn đề theo chuyên đề, giữa kỳ, cuối kỳ hoặc từ bài A đến bài B; giao cho cả lớp, nhóm hay từng em.
+            Soạn đề theo chuyên đề, giữa kỳ, cuối kỳ hoặc tải trực tiếp file Word (.docx), PDF, Ảnh của cô để giao cho lớp.
           </p>
         </button>
 

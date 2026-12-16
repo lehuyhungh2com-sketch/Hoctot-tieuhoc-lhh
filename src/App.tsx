@@ -30,6 +30,7 @@ import {
   AppBackupData,
   AttemptRecord,
   ContestItem,
+  ContestSubmissionRecord,
   Difficulty,
   Question,
   ScannedWorksheet,
@@ -66,10 +67,15 @@ import { ContestTakeModal } from './components/ContestTakeModal';
 import { AdminPanelModal } from './components/AdminPanelModal';
 import { LoginScreen } from './components/LoginScreen';
 import { StaffOverviewDashboard, StaffSection } from './components/StaffOverviewDashboard';
-import { doc, getDoc } from 'firebase/firestore';
+import {
+  StudentAssignmentBanner,
+  StudentNotificationBell,
+} from './components/StudentAssignmentReminders';
+import { collection, doc, getDoc, getDocs, limit, query, where } from 'firebase/firestore';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { auth, db, testFirestoreConnection } from './firebase';
 import { ADMIN_EMAIL } from './utils/authHelpers';
+import { canStudentAccessContest } from './utils/contestHelpers';
 import {
   fetchStudentCloudProgress,
   syncStudentActivityResult,
@@ -135,9 +141,90 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
   const [authReady, setAuthReady] = useState(false);
 
+  // Student assignment notifications (fetched once on student login + refreshed on submission)
+  const [studentContests, setStudentContests] = useState<ContestItem[]>([]);
+  const [studentSubmissions, setStudentSubmissions] = useState<ContestSubmissionRecord[]>([]);
+
   const isStaff = currentUser?.role === 'admin' || currentUser?.role === 'teacher';
   const isAdmin = currentUser?.role === 'admin';
   const isStudent = currentUser?.role === 'student';
+
+  // Fetch assigned contests & own submissions for student homework reminders
+  useEffect(() => {
+    if (!currentUser || currentUser.role !== 'student') {
+      setStudentContests([]);
+      setStudentSubmissions([]);
+      return;
+    }
+    let active = true;
+    const loadStudentAssignments = async () => {
+      try {
+        const [contestSnap, subSnap] = await Promise.all([
+          getDocs(query(collection(db, 'contests'), limit(50))),
+          getDocs(
+            query(
+              collection(db, 'contest_submissions'),
+              where('userId', '==', currentUser.uid),
+              limit(100)
+            )
+          ),
+        ]);
+        if (!active) return;
+
+        const accessible: ContestItem[] = [];
+        contestSnap.forEach((d) => {
+          const item = { id: d.id, ...(d.data() as Omit<ContestItem, 'id'>) };
+          if (canStudentAccessContest(item, currentUser)) {
+            accessible.push(item);
+          }
+        });
+        accessible.sort((a, b) =>
+          (b.createdAt || b.startDate || '').localeCompare(a.createdAt || a.startDate || '')
+        );
+        setStudentContests(accessible);
+
+        const subs: ContestSubmissionRecord[] = [];
+        subSnap.forEach((d) => {
+          subs.push({ id: d.id, ...(d.data() as Omit<ContestSubmissionRecord, 'id'>) });
+        });
+        setStudentSubmissions(subs);
+      } catch {
+        // Non-blocking: students can still open Bài cô giao directly
+      }
+    };
+    loadStudentAssignments();
+    return () => {
+      active = false;
+    };
+  }, [currentUser?.uid, currentUser?.role, currentUser?.classId]);
+
+  const studentReminderSummary = useMemo(() => {
+    const subByContest = new Map<string, ContestSubmissionRecord>();
+    studentSubmissions.forEach((s) => {
+      const existing = subByContest.get(s.contestId);
+      if (
+        !existing ||
+        s.score / Math.max(1, s.total) > existing.score / Math.max(1, existing.total)
+      ) {
+        subByContest.set(s.contestId, s);
+      }
+    });
+
+    const pendingContests: ContestItem[] = [];
+    const completedContests: { contest: ContestItem; bestSubmission: ContestSubmissionRecord }[] =
+      [];
+
+    studentContests.forEach((c) => {
+      const best = subByContest.get(c.id);
+      if (best) {
+        completedContests.push({ contest: c, bestSubmission: best });
+      } else {
+        pendingContests.push(c);
+      }
+    });
+
+    return { pendingContests, completedContests };
+  }, [studentContests, studentSubmissions]);
 
   // Startup Firestore connectivity test
   useEffect(() => {
@@ -683,6 +770,7 @@ export default function App() {
         <WorksheetScannerTab
           worksheets={worksheets}
           completedIds={completedIds}
+          currentUser={currentUser}
           onSaveWorksheet={handleSaveWorksheet}
           onDeleteWorksheet={handleDeleteWorksheet}
           onRecordAttempt={handleRecordAttempt}
@@ -1557,6 +1645,13 @@ export default function App() {
 
               {/* Zone 3: Compact Student Actions */}
               <div className="flex items-center gap-2 shrink-0">
+                <StudentNotificationBell
+                  pendingContests={studentReminderSummary.pendingContests}
+                  completedContests={studentReminderSummary.completedContests}
+                  onStartContest={(contest) => setActiveContestToTake(contest)}
+                  onOpenAllContests={() => setStudentTab('contests')}
+                />
+
                 <button
                   type="button"
                   onClick={() => setLeaderboardOpen(true)}
@@ -1833,7 +1928,14 @@ export default function App() {
               }}
             />
           ) : (
-            renderCurriculumWorkspace(false)
+            <>
+              <StudentAssignmentBanner
+                pendingContests={studentReminderSummary.pendingContests}
+                onStartContest={(contest) => setActiveContestToTake(contest)}
+                onOpenAllContests={() => setStudentTab('contests')}
+              />
+              {renderCurriculumWorkspace(false)}
+            </>
           )}
         </main>
 
@@ -1995,6 +2097,7 @@ export default function App() {
         onClose={() => setActiveContestToTake(null)}
         onSubmissionSaved={(rec, starsEarned) => {
           if (currentUser.role !== 'student') return;
+          setStudentSubmissions((prev) => [rec, ...prev]);
           const contestPoints = Math.round(rec.score * 12) + 15 + starsEarned * 2;
           setProfile((prev) => ({
             ...prev,

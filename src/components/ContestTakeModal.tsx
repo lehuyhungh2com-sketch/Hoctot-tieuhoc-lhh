@@ -5,6 +5,11 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Eye,
+  EyeOff,
+  Lightbulb,
+  Lock,
+  RotateCcw,
   Send,
   Sparkles,
   Star,
@@ -15,7 +20,13 @@ import {
 import { addDoc, collection, doc, increment, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { ContestItem, ContestSubmissionRecord, UserAccount } from '../types';
-import { checkContestAnswer, getExamTypeShortLabel } from '../utils/contestHelpers';
+import { formatDateVN } from '../utils/authHelpers';
+import {
+  checkContestAnswer,
+  getAnswerReviewModeShortLabel,
+  getExamTypeShortLabel,
+  isContestDeadlinePassed,
+} from '../utils/contestHelpers';
 
 interface ContestTakeModalProps {
   contest: ContestItem | null;
@@ -36,6 +47,7 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
   const [secondsLeft, setSecondsLeft] = useState(durationSeconds);
   const [submitted, setSubmitted] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [staffShowFullAnswers, setStaffShowFullAnswers] = useState(false);
   const [resultSummary, setResultSummary] = useState<{
     correctCount: number;
     total: number;
@@ -50,6 +62,7 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
     setAnswers({});
     setSecondsLeft((contest.durationMinutes || 20) * 60);
     setSubmitted(false);
+    setStaffShowFullAnswers(false);
     setResultSummary(null);
   }, [contest?.id]);
 
@@ -84,6 +97,26 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
 
   const questions = contest.questions || [];
   const activeQ = questions[currentIdx];
+
+  const effectiveReviewMode = contest.answerReviewMode || 'hints_only';
+  const deadlineUnlocked = Boolean(
+    contest.revealAnswersAfterDeadline && isContestDeadlinePassed(contest.endDate)
+  );
+  const isStaffPreview = Boolean(currentUser && currentUser.role !== 'student');
+  const canSeeFullAnswers =
+    effectiveReviewMode === 'full_after_submit' ||
+    deadlineUnlocked ||
+    (isStaffPreview && staffShowFullAnswers);
+  const canSeeHints = effectiveReviewMode === 'hints_only' && !canSeeFullAnswers;
+
+  const handleRetryExam = () => {
+    setAnswers({});
+    setCurrentIdx(0);
+    setSecondsLeft((contest.durationMinutes || 20) * 60);
+    setSubmitted(false);
+    setResultSummary(null);
+    setStaffShowFullAnswers(false);
+  };
 
   const formatTimer = (sec: number) => {
     const m = Math.floor(sec / 60);
@@ -168,7 +201,9 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
       return {
         emoji: '🌟',
         title: 'Giỏi lắm! Con làm rất chắc chắn!',
-        desc: 'Con đã nắm rất tốt phần kiến thức này. Xem lại vài câu còn nhầm để lần sau đạt điểm tuyệt đối nhé!',
+        desc: canSeeFullAnswers
+          ? 'Con đã nắm rất tốt phần kiến thức này. Xem lại vài câu còn nhầm để lần sau đạt điểm tuyệt đối nhé!'
+          : 'Con đã nắm rất tốt phần kiến thức này. Hãy xem lại các câu còn nhầm, tự suy nghĩ lại để đạt điểm tuyệt đối nhé!',
         tone: 'from-emerald-500 via-teal-500 to-sky-600',
       };
     }
@@ -176,14 +211,18 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
       return {
         emoji: '👏',
         title: 'Con đã rất cố gắng!',
-        desc: 'Kết quả khá tốt rồi! Hãy xem phần giải thích bên dưới để ghi nhớ thêm kiến thức nhé!',
+        desc: canSeeFullAnswers
+          ? 'Kết quả khá tốt rồi! Hãy xem phần giải thích bên dưới để ghi nhớ thêm kiến thức nhé!'
+          : 'Kết quả khá tốt rồi! Hãy xem gợi ý ở các câu chưa đúng rồi tự suy nghĩ làm lại nhé!',
         tone: 'from-sky-500 via-blue-600 to-indigo-600',
       };
     }
     return {
       emoji: '💪',
       title: 'Cố lên nhé chiến binh nhỏ!',
-      desc: 'Đừng buồn nha, mỗi lần làm bài là một lần con tiến bộ hơn. Xem kỹ lời giải rồi thử sức lại nhé!',
+      desc: canSeeFullAnswers
+        ? 'Đừng buồn nha, mỗi lần làm bài là một lần con tiến bộ hơn. Xem kỹ lời giải rồi thử sức lại nhé!'
+        : 'Đừng buồn nha, mỗi lần làm bài là một lần con tiến bộ hơn. Hãy suy nghĩ lại các câu chưa đúng rồi thử sức lại nhé!',
       tone: 'from-indigo-500 via-violet-500 to-purple-600',
     };
   })();
@@ -465,18 +504,90 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
               </div>
             )}
 
-            {currentUser && currentUser.role !== 'student' && (
-              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 font-medium">
-                Chế độ xem thử của {currentUser.role === 'admin' ? 'Admin' : 'Giáo viên'}: kết quả này không lưu vào bảng xếp hạng thi đua của học sinh.
+            {isStaffPreview && (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 font-medium flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Chế độ xem thử của {currentUser?.role === 'admin' ? 'Admin' : 'Giáo viên'}: kết quả này không lưu vào bảng xếp hạng của học sinh.
+                </span>
+                {effectiveReviewMode !== 'full_after_submit' && !deadlineUnlocked && (
+                  <button
+                    type="button"
+                    onClick={() => setStaffShowFullAnswers((v) => !v)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-800 hover:bg-slate-100 font-bold cursor-pointer"
+                  >
+                    {staffShowFullAnswers ? (
+                      <>
+                        <EyeOff className="w-3.5 h-3.5" />
+                        <span>Xem đúng như Học sinh</span>
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="w-3.5 h-3.5 text-sky-600" />
+                        <span>Hiện đáp án (Chế độ GV)</span>
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
             )}
 
             {/* Answer Review */}
             <div className="space-y-3">
-              <h4 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                <Award className="w-4 h-4 text-sky-600" />
-                <span>Xem lại bài làm &amp; lời giải chi tiết</span>
-              </h4>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <Award className="w-4 h-4 text-sky-600" />
+                  <span>
+                    {canSeeFullAnswers
+                      ? 'Xem lại bài làm & lời giải chi tiết'
+                      : canSeeHints
+                        ? 'Xem lại kết quả & Gợi ý tự sửa câu sai'
+                        : 'Kết quả chấm bài (Đáp án đang được giữ kín)'}
+                  </span>
+                </h4>
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-[11px] font-bold">
+                  {!canSeeFullAnswers && <Lock className="w-3 h-3 text-amber-600" />}
+                  <span>
+                    {deadlineUnlocked && effectiveReviewMode !== 'full_after_submit'
+                      ? 'Đã mở đáp án sau hạn nộp'
+                      : getAnswerReviewModeShortLabel(effectiveReviewMode)}
+                  </span>
+                </span>
+              </div>
+
+              {!canSeeFullAnswers && (
+                <div
+                  className={`p-3.5 rounded-2xl border text-xs leading-relaxed flex items-start gap-2.5 ${
+                    canSeeHints
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-indigo-50 border-indigo-200 text-indigo-900'
+                  }`}
+                >
+                  {canSeeHints ? (
+                    <Lightbulb className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  ) : (
+                    <Lock className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                  )}
+                  <div>
+                    {canSeeHints ? (
+                      <p>
+                        Thầy/cô đang bật chế độ <strong>Ẩn đáp án — chỉ hiện gợi ý</strong> để con
+                        tự suy nghĩ sửa lại câu chưa đúng thay vì nhìn kết quả ngay.
+                      </p>
+                    ) : (
+                      <p>
+                        Thầy/cô đang bật chế độ <strong>Bảo mật đề thi</strong>: hệ thống chỉ báo
+                        điểm và câu đúng/sai, tạm giữ kín đáp án và lời giải chi tiết.
+                      </p>
+                    )}
+                    {contest.revealAnswersAfterDeadline && contest.endDate && (
+                      <p className="mt-1 font-semibold">
+                        Đáp án chi tiết sẽ tự động mở sau ngày {formatDateVN(contest.endDate)}.
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+
               <div className="space-y-3">
                 {questions.map((q, idx) => {
                   const userAns = answers[q.id] || '';
@@ -500,21 +611,48 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
                           <XCircle className="w-5 h-5 text-rose-500 shrink-0" />
                         )}
                       </div>
-                      <div className="text-xs space-y-1">
+                      <div className="text-xs space-y-1.5">
                         <p className="text-slate-700">
                           Bài làm của con:{' '}
                           <strong className={ok ? 'text-emerald-700' : 'text-rose-700'}>
                             {userAns || '(Chưa trả lời)'}
                           </strong>
+                          {ok && (
+                            <span className="ml-2 inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-bold">
+                              Chính xác
+                            </span>
+                          )}
                         </p>
-                        {!ok && (
+
+                        {!ok && canSeeFullAnswers && (
                           <p className="text-emerald-800">
                             Đáp án đúng: <strong>{q.answer}</strong>
                           </p>
                         )}
-                        {q.explanation && (
+
+                        {canSeeFullAnswers && q.explanation && (
                           <p className="text-slate-600 bg-white/80 p-2.5 rounded-xl border border-slate-200/70">
                             💡 <strong>Giải thích:</strong> {q.explanation}
+                          </p>
+                        )}
+
+                        {!ok && canSeeHints && (
+                          <div className="bg-amber-50/90 border border-amber-200 text-amber-900 p-2.5 rounded-xl space-y-1">
+                            <p className="font-bold flex items-center gap-1.5">
+                              <Lightbulb className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                              <span>Gợi ý tư duy (chưa hiện đáp án):</span>
+                            </p>
+                            <p className="leading-relaxed">
+                              {q.hint ||
+                                'Con hãy đọc kỹ lại yêu cầu đề bài, tính nháp cẩn thận từng bước rồi kiểm tra lại kết quả nhé!'}
+                            </p>
+                          </div>
+                        )}
+
+                        {!ok && !canSeeFullAnswers && !canSeeHints && (
+                          <p className="text-slate-600 bg-white/80 p-2.5 rounded-xl border border-slate-200/80 flex items-center gap-1.5">
+                            <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                            <span>Đáp án và lời giải đang được thầy/cô giữ kín.</span>
                           </p>
                         )}
                       </div>
@@ -524,7 +662,19 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
               </div>
             </div>
 
-            <div className="flex justify-end pt-2">
+            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
+              {!canSeeFullAnswers &&
+                resultSummary &&
+                resultSummary.correctCount < resultSummary.total && (
+                  <button
+                    type="button"
+                    onClick={handleRetryExam}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-xl cursor-pointer"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    <span>Làm lại bài để tự sửa câu sai</span>
+                  </button>
+                )}
               <button
                 type="button"
                 onClick={onClose}

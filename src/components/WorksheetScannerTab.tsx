@@ -1,22 +1,38 @@
 import React, { useRef, useState } from 'react';
 import {
+  AlertCircle,
   Camera,
+  CheckCircle2,
   FileImage,
+  FileSpreadsheet,
+  FileText,
   FolderOpen,
   Loader2,
   Printer,
+  Send,
   Sparkles,
   Trash2,
   Upload,
   Wand2,
-  AlertCircle,
 } from 'lucide-react';
-import { Question, ScannedWorksheet, Subject } from '../types';
+import { addDoc, collection, getDocs } from 'firebase/firestore';
+import { db } from '../firebase';
+import { Classroom, ContestItem, Question, ScannedWorksheet, Subject, UserAccount } from '../types';
 import { QuestionCard } from './QuestionCard';
+import {
+  ACCEPTED_TEACHER_FILE_ATTR,
+  PreparedTeacherFile,
+  formatFileSize,
+  getFileKindLabel,
+  parseTeacherFileOnServer,
+  prepareTeacherUploadFile,
+} from '../utils/fileUploadHelpers';
+import { syncPublicContestAnnouncement } from '../utils/announcementSync';
 
 interface WorksheetScannerTabProps {
   worksheets: ScannedWorksheet[];
   completedIds: string[];
+  currentUser?: UserAccount | null;
   onSaveWorksheet: (ws: ScannedWorksheet) => void;
   onDeleteWorksheet: (id: string) => void;
   onRecordAttempt: (params: {
@@ -35,71 +51,18 @@ function getSubjectShortLabel(subject: Subject): string {
   return 'Toán';
 }
 
-async function createCompressedImage(file: File): Promise<{ fullBase64: string; mimeType: string; thumbUrl: string }> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Không thể đọc tệp ảnh này.'));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error('Ảnh bị lỗi hoặc không đúng định dạng.'));
-      img.onload = () => {
-        // Resize full image if excessively huge (keep crisp <= 1800px for fast accurate Gemini Vision)
-        const maxDim = 1800;
-        let w = img.width;
-        let h = img.height;
-        if (w > maxDim || h > maxDim) {
-          const ratio = Math.min(maxDim / w, maxDim / h);
-          w = Math.round(w * ratio);
-          h = Math.round(h * ratio);
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve({
-            fullBase64: String(reader.result),
-            mimeType: file.type || 'image/jpeg',
-            thumbUrl: String(reader.result),
-          });
-          return;
-        }
-        ctx.drawImage(img, 0, 0, w, h);
-        const fullBase64 = canvas.toDataURL('image/jpeg', 0.88);
-
-        // Small thumbnail for localStorage
-        const tMax = 240;
-        const tRatio = Math.min(1, tMax / Math.max(w, h));
-        const tCanvas = document.createElement('canvas');
-        tCanvas.width = Math.round(w * tRatio);
-        tCanvas.height = Math.round(h * tRatio);
-        const tCtx = tCanvas.getContext('2d');
-        tCtx?.drawImage(canvas, 0, 0, tCanvas.width, tCanvas.height);
-        const thumbUrl = tCanvas.toDataURL('image/jpeg', 0.65);
-
-        resolve({
-          fullBase64,
-          mimeType: 'image/jpeg',
-          thumbUrl,
-        });
-      };
-      img.src = String(reader.result);
-    };
-    reader.readAsDataURL(file);
-  });
-}
-
 export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
   worksheets,
   completedIds,
+  currentUser,
   onSaveWorksheet,
   onDeleteWorksheet,
   onRecordAttempt,
   onOpenPrint,
 }) => {
-  const [selectedFileUrl, setSelectedFileUrl] = useState<string | null>(null);
-  const [thumbUrl, setThumbUrl] = useState<string | undefined>(undefined);
-  const [mimeType, setMimeType] = useState<string>('image/jpeg');
+  const canAssignToClass = currentUser?.role === 'teacher' || currentUser?.role === 'admin';
+
+  const [preparedFile, setPreparedFile] = useState<PreparedTeacherFile | null>(null);
   const [subjectHint, setSubjectHint] = useState<'auto' | Subject>('auto');
   const [isDragging, setIsDragging] = useState(false);
 
@@ -107,6 +70,17 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
   const [cloningId, setCloningId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeWorksheetId, setActiveWorksheetId] = useState<string | null>(worksheets[0]?.id ?? null);
+
+  // Quick publish worksheet to class contest state (for Teacher / Admin)
+  const [showPublishBox, setShowPublishBox] = useState(false);
+  const [classes, setClasses] = useState<Classroom[]>([]);
+  const [publishClassId, setPublishClassId] = useState<string>('all');
+  const [publishDuration, setPublishDuration] = useState<number>(20);
+  const [publishEndDate, setPublishEndDate] = useState<string>(
+    new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)
+  );
+  const [publishing, setPublishing] = useState(false);
+  const [publishNotice, setPublishNotice] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -116,49 +90,31 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
   const handleFileChosen = async (file: File | undefined) => {
     if (!file) return;
     setErrorMsg(null);
-    const validTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'];
-    if (file.type && !validTypes.includes(file.type) && !file.type.startsWith('image/')) {
-      setErrorMsg('Vui lòng chọn ảnh định dạng JPG, PNG hoặc WEBP.');
-      return;
-    }
     try {
-      const processed = await createCompressedImage(file);
-      setSelectedFileUrl(processed.fullBase64);
-      setThumbUrl(processed.thumbUrl);
-      setMimeType(processed.mimeType);
+      const prepared = await prepareTeacherUploadFile(file);
+      setPreparedFile(prepared);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Không thể đọc tệp ảnh.');
+      setErrorMsg(err instanceof Error ? err.message : 'Không thể đọc tệp đã chọn.');
     }
   };
 
   const handleScan = async () => {
-    if (!selectedFileUrl || scanning) return;
+    if (!preparedFile || scanning) return;
     setScanning(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/ai/scan-worksheet', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: selectedFileUrl,
-          mimeType,
-          subjectHint,
-        }),
+      const newWs = await parseTeacherFileOnServer({
+        prepared: preparedFile,
+        subjectHint,
+        mode: 'worksheet',
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Không thể số hóa phiếu bài tập.');
-      }
-      const newWs: ScannedWorksheet = {
-        ...data.worksheet,
-        imageThumbnail: thumbUrl,
-      };
       onSaveWorksheet(newWs);
       setActiveWorksheetId(newWs.id);
-      setSelectedFileUrl(null);
-      setThumbUrl(undefined);
+      setPreparedFile(null);
+      setPublishNotice(null);
+      setShowPublishBox(false);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Lỗi kết nối AI khi quét phiếu.');
+      setErrorMsg(err instanceof Error ? err.message : 'Lỗi kết nối AI khi phân tích file.');
     } finally {
       setScanning(false);
     }
@@ -192,15 +148,84 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
     }
   };
 
+  const handleOpenPublishBox = async () => {
+    setPublishNotice(null);
+    if (!showPublishBox && classes.length === 0 && currentUser) {
+      try {
+        const snap = await getDocs(collection(db, 'classes'));
+        const list: Classroom[] = [];
+        snap.forEach((d) => list.push({ id: d.id, ...(d.data() as Omit<Classroom, 'id'>) }));
+        const scoped =
+          currentUser.role === 'admin'
+            ? list
+            : list.filter((cl) => cl.teacherId === currentUser.uid);
+        setClasses(scoped);
+        if (scoped.length > 0) setPublishClassId(scoped[0].id);
+      } catch {
+        // Fallback to 'all' if classes cannot be fetched
+      }
+    }
+    setShowPublishBox((prev) => !prev);
+  };
+
+  const handlePublishAsContest = async (ws: ScannedWorksheet) => {
+    if (!currentUser || publishing || ws.questions.length === 0) return;
+    setPublishing(true);
+    setErrorMsg(null);
+    setPublishNotice(null);
+    try {
+      const targetClass = classes.find((cl) => cl.id === publishClassId);
+      const isSpecificClass = Boolean(targetClass && publishClassId !== 'all');
+      const cleanQuestions = JSON.parse(JSON.stringify(ws.questions)) as Question[];
+
+      const newContest: Omit<ContestItem, 'id'> = {
+        title: ws.title,
+        subject: ws.subject,
+        examType: 'from_file',
+        scopeLabel: ws.sourceFileName
+          ? `Đề từ file: ${ws.sourceFileName}`
+          : 'Phiếu bài tập số hóa của cô',
+        ...(ws.sourceFileName ? { sourceFileName: ws.sourceFileName } : {}),
+        difficultyFilter: 'all',
+        durationMinutes: publishDuration,
+        answerReviewMode: 'hints_only',
+        revealAnswersAfterDeadline: true,
+        teacherId: currentUser.uid,
+        teacherName: currentUser.name,
+        assignTargetType: isSpecificClass ? 'class' : 'all',
+        classId: isSpecificClass && targetClass ? targetClass.id : 'all',
+        className: isSpecificClass && targetClass ? targetClass.name : 'Toàn trường (Mọi lớp)',
+        assignedStudentIds: [],
+        assignedStudentNames: [],
+        startDate: new Date().toISOString().slice(0, 10),
+        endDate: publishEndDate || new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+        questions: cleanQuestions,
+        participantsCount: 0,
+        createdAt: new Date().toISOString(),
+      };
+
+      const docRef = await addDoc(collection(db, 'contests'), newContest);
+      await syncPublicContestAnnouncement({ id: docRef.id, ...newContest });
+      setShowPublishBox(false);
+      setPublishNotice(
+        `Đã giao "${ws.title}" (${cleanQuestions.length} câu · ${publishDuration} phút · Chế độ ẩn đáp án) cho ${newContest.className}!`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Không thể phát đề lên kỳ thi lúc này.');
+    } finally {
+      setPublishing(false);
+    }
+  };
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-      {/* Left Column: Upload/Scan + Saved Library */}
+      {/* Left Column: Upload/Parse File + Saved Library */}
       <aside className="lg:col-span-4 space-y-5">
-        {/* Upload & Scan Box */}
+        {/* Upload & Parse Box */}
         <div className="bg-white border border-slate-200 rounded-2xl p-5">
-          <h2 className="text-lg font-bold text-slate-900 mb-1">Quét phiếu bài tập của cô</h2>
+          <h2 className="text-lg font-bold text-slate-900 mb-1">Tạo bài tập từ File của cô</h2>
           <p className="text-sm text-slate-600 mb-4">
-            Chụp hoặc tải ảnh phiếu Toán / Tiếng Việt / Tiếng Anh để AI biến thành bài tập tương tác trên web.
+            Tải file Word (.docx), PDF, TXT hoặc chụp ảnh phiếu bài tập Toán / Tiếng Việt / Tiếng Anh để AI chuyển thành bài tập tương tác có chấm chữa.
           </p>
 
           {/* Dropzone */}
@@ -219,38 +244,62 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
               isDragging ? 'border-sky-500 bg-sky-50' : 'border-slate-300 bg-slate-50/70'
             }`}
           >
-            {selectedFileUrl ? (
+            {preparedFile ? (
               <div className="space-y-3">
-                <img
-                  src={selectedFileUrl}
-                  alt="Ảnh phiếu bài tập đã chọn"
-                  className="max-h-52 mx-auto rounded-lg border border-slate-200 object-contain"
-                />
+                {preparedFile.previewImageUrl ? (
+                  <img
+                    src={preparedFile.previewImageUrl}
+                    alt="Ảnh phiếu bài tập đã chọn"
+                    className="max-h-52 mx-auto rounded-lg border border-slate-200 object-contain"
+                  />
+                ) : (
+                  <div className="bg-white border border-slate-200 rounded-xl p-3 flex items-center gap-3 text-left">
+                    <div className="w-10 h-10 rounded-xl bg-sky-50 border border-sky-200 flex items-center justify-center shrink-0">
+                      {preparedFile.kind === 'docx' ? (
+                        <FileText className="w-5 h-5 text-sky-700" />
+                      ) : preparedFile.kind === 'pdf' ? (
+                        <FileSpreadsheet className="w-5 h-5 text-rose-600" />
+                      ) : (
+                        <FileText className="w-5 h-5 text-slate-600" />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-bold text-slate-900 truncate">{preparedFile.fileName}</p>
+                      <p className="text-[11px] text-slate-500">
+                        {getFileKindLabel(preparedFile.kind)} · {formatFileSize(preparedFile.fileSize)}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => {
-                    setSelectedFileUrl(null);
-                    setThumbUrl(undefined);
-                  }}
+                  onClick={() => setPreparedFile(null)}
                   className="text-xs font-semibold text-rose-600 hover:underline cursor-pointer"
                 >
-                  Chọn ảnh khác
+                  Chọn file khác
                 </button>
               </div>
             ) : (
               <div className="py-3 space-y-2">
-                <FileImage className="w-9 h-9 text-sky-600 mx-auto" />
-                <p className="text-sm font-semibold text-slate-800">Kéo thả ảnh phiếu vào đây</p>
-                <p className="text-xs text-slate-500">Hỗ trợ JPG, PNG, WEBP</p>
+                <div className="flex items-center justify-center gap-2">
+                  <FileText className="w-8 h-8 text-sky-600" />
+                  <FileImage className="w-8 h-8 text-emerald-600" />
+                </div>
+                <p className="text-sm font-semibold text-slate-800">Kéo thả file phiếu vào đây</p>
+                <p className="text-xs text-slate-500">Hỗ trợ DOCX, PDF, TXT, JPG, PNG, WEBP (tối đa 15MB)</p>
               </div>
             )}
 
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/jpeg,image/png,image/webp,image/*"
+              accept={ACCEPTED_TEACHER_FILE_ATTR}
               className="hidden"
-              onChange={(e) => handleFileChosen(e.target.files?.[0])}
+              onChange={(e) => {
+                handleFileChosen(e.target.files?.[0]);
+                e.target.value = '';
+              }}
             />
             <input
               ref={cameraInputRef}
@@ -258,7 +307,10 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
               accept="image/*"
               capture="environment"
               className="hidden"
-              onChange={(e) => handleFileChosen(e.target.files?.[0])}
+              onChange={(e) => {
+                handleFileChosen(e.target.files?.[0]);
+                e.target.value = '';
+              }}
             />
 
             <div className="mt-3 grid grid-cols-2 gap-2">
@@ -268,7 +320,7 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
                 className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-xl hover:bg-slate-100 cursor-pointer whitespace-nowrap"
               >
                 <Upload className="w-3.5 h-3.5 text-sky-600" />
-                Tải ảnh lên
+                Chọn File / Ảnh
               </button>
               <button
                 type="button"
@@ -310,11 +362,11 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
           <button
             type="button"
             onClick={handleScan}
-            disabled={!selectedFileUrl || scanning}
+            disabled={!preparedFile || scanning}
             className="mt-4 w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-bold text-white bg-sky-600 rounded-xl hover:bg-sky-700 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {scanning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
-            <span>{scanning ? 'AI đang đọc & số hóa phiếu...' : 'Số hóa phiếu bài tập bằng AI'}</span>
+            <span>{scanning ? 'AI đang đọc & tạo bài tập...' : 'Tạo bài tập tương tác từ File'}</span>
           </button>
 
           {errorMsg && (
@@ -336,7 +388,7 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
 
           {worksheets.length === 0 ? (
             <p className="text-sm text-slate-500 py-4 text-center">
-              Chưa có phiếu nào được quét. Hãy tải ảnh phiếu bài tập của cô ở trên nhé!
+              Chưa có phiếu nào được tạo. Hãy tải file DOCX, PDF hoặc ảnh phiếu bài tập của cô ở trên nhé!
             </p>
           ) : (
             <div className="space-y-2.5 max-h-[380px] overflow-y-auto pr-1">
@@ -353,13 +405,20 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
                     <div className="flex items-start justify-between gap-2">
                       <button
                         type="button"
-                        onClick={() => setActiveWorksheetId(ws.id)}
-                        className="text-left flex-1 cursor-pointer"
+                        onClick={() => {
+                          setActiveWorksheetId(ws.id);
+                          setShowPublishBox(false);
+                          setPublishNotice(null);
+                        }}
+                        className="text-left flex-1 cursor-pointer min-w-0"
                       >
                         <p className="text-sm font-bold text-slate-900 line-clamp-2">{ws.title}</p>
                         <p className="text-xs text-slate-500 mt-1">
                           {getSubjectShortLabel(ws.subject)} · {ws.questions.length} câu · {dateStr}
                         </p>
+                        {ws.sourceFileName && (
+                          <p className="text-[11px] text-sky-700 truncate mt-0.5">{ws.sourceFileName}</p>
+                        )}
                       </button>
                       <button
                         type="button"
@@ -378,16 +437,17 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
         </div>
       </aside>
 
-      {/* Right Column: Active Scanned Worksheet Interactive Exercises */}
+      {/* Right Column: Active Worksheet Interactive Exercises */}
       <section className="lg:col-span-8">
         {activeWorksheet ? (
           <div className="space-y-5">
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 md:p-6">
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 md:p-6 space-y-4">
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div>
                   <div className="text-xs font-medium text-slate-500 mb-1">
                     {getSubjectShortLabel(activeWorksheet.subject)} lớp 4 ·{' '}
                     {activeWorksheet.questions.length} câu hỏi tương tác
+                    {activeWorksheet.sourceFileName ? ` · Nguồn: ${activeWorksheet.sourceFileName}` : ''}
                   </div>
                   <h2 className="text-xl md:text-2xl font-bold text-slate-900">{activeWorksheet.title}</h2>
                   {activeWorksheet.summary && (
@@ -395,19 +455,30 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {canAssignToClass && (
+                    <button
+                      type="button"
+                      onClick={handleOpenPublishBox}
+                      className="inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Send className="w-4 h-4" />
+                      <span>Giao làm Kỳ thi lớp</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => handleCloneWorksheet(activeWorksheet)}
                     disabled={cloningId === activeWorksheet.id}
-                    className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-indigo-900 bg-indigo-50 border border-indigo-200 rounded-xl hover:bg-indigo-100 transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold text-indigo-900 bg-indigo-50 border border-indigo-200 rounded-xl hover:bg-indigo-100 transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
                   >
                     {cloningId === activeWorksheet.id ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
                     ) : (
                       <Sparkles className="w-4 h-4 text-indigo-600" />
                     )}
-                    <span>Sinh thêm bộ đề tương tự từ phiếu này</span>
+                    <span>Sinh thêm đề tương tự</span>
                   </button>
 
                   <button
@@ -419,13 +490,93 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
                         activeWorksheet.questions
                       )
                     }
-                    className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-slate-800 bg-white border border-slate-300 rounded-xl hover:bg-slate-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-xl hover:bg-slate-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                   >
                     <Printer className="w-4 h-4 text-sky-600" />
-                    <span>In phiếu ra giấy</span>
+                    <span>In phiếu A4</span>
                   </button>
                 </div>
               </div>
+
+              {publishNotice && (
+                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl flex items-start gap-2 text-xs text-emerald-900 font-medium">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <span>{publishNotice}</span>
+                </div>
+              )}
+
+              {/* Teacher Quick Publish to Class Contest Panel */}
+              {canAssignToClass && showPublishBox && (
+                <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-xl space-y-3">
+                  <div className="text-xs font-bold text-emerald-950">
+                    Phát phiếu này thành Kỳ thi trực tuyến cho học sinh làm &amp; tự chấm điểm:
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Giao cho lớp
+                      </label>
+                      <select
+                        value={publishClassId}
+                        onChange={(e) => setPublishClassId(e.target.value)}
+                        className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none"
+                      >
+                        <option value="all">Toàn trường (Mọi lớp)</option>
+                        {classes.map((cl) => (
+                          <option key={cl.id} value={cl.id}>
+                            {cl.name} ({cl.classCode})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Thời gian làm bài
+                      </label>
+                      <select
+                        value={publishDuration}
+                        onChange={(e) => setPublishDuration(Number(e.target.value))}
+                        className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none"
+                      >
+                        {[10, 15, 20, 30, 40, 45, 60].map((m) => (
+                          <option key={m} value={m}>
+                            {m} phút
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Hạn nộp bài
+                      </label>
+                      <input
+                        type="date"
+                        value={publishEndDate}
+                        onChange={(e) => setPublishEndDate(e.target.value)}
+                        className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowPublishBox(false)}
+                      className="px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-white rounded-lg cursor-pointer"
+                    >
+                      Hủy
+                    </button>
+                    <button
+                      type="button"
+                      disabled={publishing}
+                      onClick={() => handlePublishAsContest(activeWorksheet)}
+                      className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg cursor-pointer disabled:opacity-50"
+                    >
+                      {publishing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                      <span>{publishing ? 'Đang phát đề...' : 'Xác nhận phát đề ngay'}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="space-y-4">
@@ -443,10 +594,9 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
         ) : (
           <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center">
             <Wand2 className="w-12 h-12 text-sky-500 mx-auto mb-3" />
-            <h3 className="text-lg font-bold text-slate-900">Biến phiếu giấy thành bài tập tương tác</h3>
+            <h3 className="text-lg font-bold text-slate-900">Biến file Word, PDF, Ảnh thành bài tập tương tác</h3>
             <p className="text-sm text-slate-600 max-w-md mx-auto mt-2 leading-relaxed">
-              Bố mẹ hoặc cô giáo chụp ảnh phiếu bài tập rồi bấm &ldquo;Số hóa phiếu bài tập bằng AI&rdquo;. Toàn bộ câu
-              hỏi sẽ hiện ở đây để con làm trực tiếp, có Thầy/Cô AI gợi ý và chấm chữa từng bước.
+              Thầy/cô hoặc phụ huynh tải lên file Word (.docx), PDF, TXT hoặc chụp ảnh phiếu bài tập rồi bấm &ldquo;Tạo bài tập tương tác từ File&rdquo;. Toàn bộ câu hỏi sẽ hiện ở đây để học sinh làm trực tiếp, có Thầy/Cô AI gợi ý, chấm chữa từng bước và có thể giao ngay thành Kỳ thi lớp.
             </p>
           </div>
         )}

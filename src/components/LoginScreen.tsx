@@ -1,5 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Bell,
+  Calendar,
+  Clock,
   Eye,
   EyeOff,
   KeyRound,
@@ -12,7 +15,7 @@ import {
   User,
   UserPlus,
 } from 'lucide-react';
-import { SystemAuthSettings, UserAccount } from '../types';
+import { PublicAnnouncement, SystemAuthSettings, UserAccount } from '../types';
 import { auth, db } from '../firebase';
 import {
   createUserWithEmailAndPassword,
@@ -20,13 +23,15 @@ import {
   signOut,
   updateProfile,
 } from 'firebase/auth';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, limit, query, setDoc } from 'firebase/firestore';
 import {
   ADMIN_EMAIL,
+  formatDateVN,
   formatFirebaseAuthError,
   normalizeLoginToEmail,
   sha256Hex,
 } from '../utils/authHelpers';
+import { getDeadlineBadgeInfo, getSubjectDisplayName } from '../utils/contestHelpers';
 
 interface LoginScreenProps {
   onLoginSuccess: (user: UserAccount) => void;
@@ -60,10 +65,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [showAdminBootstrap, setShowAdminBootstrap] = useState(false);
+  const [announcements, setAnnouncements] = useState<PublicAnnouncement[]>([]);
 
   useEffect(() => {
     let active = true;
-    const loadSettings = async () => {
+    const loadSettingsAndNotices = async () => {
       try {
         const snap = await getDoc(doc(db, 'system_settings', 'auth'));
         if (active && snap.exists()) {
@@ -79,8 +85,25 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
       } catch {
         // Default stays strictly locked (allowTeacherSelfRegister: false)
       }
+
+      try {
+        const noticeSnap = await getDocs(query(collection(db, 'public_announcements'), limit(12)));
+        if (!active) return;
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const list: PublicAnnouncement[] = [];
+        noticeSnap.forEach((d) => {
+          const item = { id: d.id, ...(d.data() as Omit<PublicAnnouncement, 'id'>) };
+          if (!item.endDate || item.endDate >= todayStr) {
+            list.push(item);
+          }
+        });
+        list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+        setAnnouncements(list.slice(0, 6));
+      } catch {
+        // Silently ignore if public_announcements rule is not yet deployed on personal Firebase
+      }
     };
-    loadSettings();
+    loadSettingsAndNotices();
     return () => {
       active = false;
     };
@@ -310,7 +333,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
 
   return (
     <div className="min-h-screen bg-linear-to-br from-sky-700 via-indigo-800 to-slate-900 flex items-center justify-center p-4">
-      <div className="bg-white border border-slate-200 rounded-3xl w-full max-w-md overflow-hidden shadow-2xl flex flex-col">
+      <div
+        className={`w-full ${
+          announcements.length > 0
+            ? 'max-w-4xl grid grid-cols-1 lg:grid-cols-12 gap-5 items-start'
+            : 'max-w-md'
+        }`}
+      >
+        <div
+          className={`bg-white border border-slate-200 rounded-3xl w-full overflow-hidden shadow-2xl flex flex-col ${
+            announcements.length > 0 ? 'lg:col-span-6' : ''
+          }`}
+        >
         {/* Header */}
         <div className="bg-sky-700 px-7 py-6 text-white text-center space-y-2">
           <div className="w-14 h-14 rounded-2xl bg-white/20 backdrop-blur-md flex items-center justify-center mx-auto text-3xl shadow-inner">
@@ -559,6 +593,75 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
             </div>
           )}
         </div>
+        </div>
+
+        {/* Public Assignment Reminder Board (Non-PII: only class/title/deadline) */}
+        {announcements.length > 0 && (
+          <div className="lg:col-span-6 bg-white/95 backdrop-blur-md border border-white/30 rounded-3xl shadow-2xl overflow-hidden flex flex-col">
+            <div className="bg-amber-500 px-6 py-4 text-white flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-white/20 flex items-center justify-center shrink-0">
+                  <Bell className="w-5 h-5 text-white" />
+                </div>
+                <div>
+                  <h2 className="text-sm font-extrabold">Thông Báo Bài Tập &amp; Kỳ Thi Đang Mở</h2>
+                  <p className="text-[11px] text-amber-100">
+                    Con hãy đăng nhập tài khoản cô cấp để vào làm bài đúng hạn nhé!
+                  </p>
+                </div>
+              </div>
+              <span className="px-2.5 py-1 rounded-lg bg-white/20 text-xs font-extrabold shrink-0">
+                {announcements.length} bài mới
+              </span>
+            </div>
+
+            <div className="p-5 space-y-3 max-h-[460px] overflow-y-auto">
+              {announcements.map((item) => {
+                const dueInfo = getDeadlineBadgeInfo(item.endDate);
+                return (
+                  <div
+                    key={item.id}
+                    className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/80 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-sky-100 text-sky-800">
+                          {getSubjectDisplayName(item.subject)}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-indigo-100 text-indigo-800">
+                          {item.targetLabel}
+                        </span>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                          dueInfo.urgent
+                            ? 'bg-rose-100 text-rose-800'
+                            : 'bg-emerald-100 text-emerald-800'
+                        }`}
+                      >
+                        {dueInfo.label}
+                      </span>
+                    </div>
+                    <h3 className="text-sm font-bold text-slate-900 leading-snug">{item.title}</h3>
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
+                      <span>GV: {item.teacherName}</span>
+                      <span className="inline-flex items-center gap-1">
+                        <Clock className="w-3 h-3 text-slate-400" />
+                        {item.questionCount} câu · {item.durationMinutes} phút
+                      </span>
+                      {item.endDate && (
+                        <span className="inline-flex items-center gap-1 font-semibold text-amber-800">
+                          <Calendar className="w-3 h-3 text-amber-600" />
+                          Hạn: {formatDateVN(item.endDate)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

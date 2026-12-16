@@ -1,8 +1,10 @@
 import {
+  ContestAnswerReviewMode,
   ContestAssignTarget,
   ContestExamType,
   ContestItem,
   Question,
+  Subject,
   UserAccount,
   WeekLesson,
 } from '../types';
@@ -55,11 +57,92 @@ export const EXAM_TYPE_OPTIONS: {
     shortLabel: 'Tự chọn bài',
     description: 'Tích chọn từng bài học cụ thể để ghép đề linh hoạt',
   },
+  {
+    id: 'from_file',
+    label: 'Tạo đề từ File (DOCX / PDF / Ảnh)',
+    shortLabel: 'Đề từ File',
+    description: 'Tải lên file Word (.docx), PDF, TXT hoặc ảnh đề của cô để AI tự động tách câu hỏi & đáp án',
+  },
 ];
 
 export function getExamTypeShortLabel(type?: ContestExamType): string {
   const found = EXAM_TYPE_OPTIONS.find((o) => o.id === type);
   return found ? found.shortLabel : 'Kiểm tra lớp';
+}
+
+export const ANSWER_REVIEW_MODE_OPTIONS: {
+  id: ContestAnswerReviewMode;
+  label: string;
+  shortLabel: string;
+  description: string;
+}[] = [
+  {
+    id: 'hints_only',
+    label: 'Ẩn đáp án — chỉ hiện gợi ý ở câu sai (Khuyên dùng)',
+    shortLabel: 'Ẩn đáp án · Hiện gợi ý',
+    description: 'Báo điểm và câu đúng/sai, chỉ đưa gợi ý tư duy ở câu sai để con tự suy nghĩ làm lại',
+  },
+  {
+    id: 'score_only',
+    label: 'Chỉ báo điểm & số câu đúng/sai (Bảo mật đề)',
+    shortLabel: 'Chỉ báo điểm · Giữ kín đề',
+    description: 'Giữ kín hoàn toàn đáp án và lời giải để chống lộ đề giữa các bạn trong lớp',
+  },
+  {
+    id: 'full_after_submit',
+    label: 'Hiện đầy đủ đáp án & lời giải ngay sau khi nộp',
+    shortLabel: 'Hiện đáp án ngay',
+    description: 'Phù hợp cho bài ôn luyện tự do khi muốn con xem lời giải chi tiết ngay lập tức',
+  },
+];
+
+export function getAnswerReviewModeShortLabel(mode?: ContestAnswerReviewMode): string {
+  const resolved = mode || 'hints_only';
+  const found = ANSWER_REVIEW_MODE_OPTIONS.find((o) => o.id === resolved);
+  return found ? found.shortLabel : 'Ẩn đáp án · Hiện gợi ý';
+}
+
+export function getSubjectDisplayName(subject?: Subject): string {
+  if (subject === 'vietnamese') return 'Tiếng Việt 4';
+  if (subject === 'english') return 'Tiếng Anh 4';
+  return 'Toán 4';
+}
+
+export function isContestDeadlinePassed(endDate?: string): boolean {
+  if (!endDate) return false;
+  const todayStr = new Date().toISOString().slice(0, 10);
+  return endDate < todayStr;
+}
+
+export function getDeadlineBadgeInfo(endDate?: string): {
+  label: string;
+  urgent: boolean;
+  expired: boolean;
+} {
+  if (!endDate) return { label: 'Đang mở', urgent: false, expired: false };
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const due = new Date(`${endDate}T00:00:00`);
+  if (Number.isNaN(due.getTime())) return { label: endDate, urgent: false, expired: false };
+
+  const diffDays = Math.round((due.getTime() - today.getTime()) / 86400000);
+  if (diffDays < 0) return { label: 'Đã quá hạn', urgent: false, expired: true };
+  if (diffDays === 0) return { label: 'Hết hạn hôm nay', urgent: true, expired: false };
+  if (diffDays === 1) return { label: 'Còn 1 ngày', urgent: true, expired: false };
+  if (diffDays <= 2) return { label: `Còn ${diffDays} ngày`, urgent: true, expired: false };
+  return { label: `Còn ${diffDays} ngày`, urgent: false, expired: false };
+}
+
+/**
+ * Returns a privacy-safe target label for unauthenticated login boards (never leaks individual student names).
+ */
+export function buildPublicTargetLabel(contest: Pick<ContestItem, 'assignTargetType' | 'classId' | 'className'>): string {
+  if (contest.assignTargetType === 'individual') return 'Bài giao riêng (Đăng nhập để xem)';
+  if (contest.assignTargetType === 'student_group') return 'Nhóm học sinh được chọn';
+  if (contest.assignTargetType === 'class' || (contest.classId && contest.classId !== 'all')) {
+    return contest.className || 'Theo lớp';
+  }
+  return 'Toàn trường';
 }
 
 export function getAssignTargetSummary(contest: ContestItem): string {
@@ -178,6 +261,13 @@ export function getLessonsForExamScope(
     }
     const matched = lessons.filter((l) => l.semester === 'hk2');
     return { matchedLessons: matched, scopeLabel: 'Cuối Học kì 2 (Tuần 19 → Tuần 35)' };
+  }
+
+  if (examType === 'from_file') {
+    return {
+      matchedLessons: [],
+      scopeLabel: 'Tạo đề trực tiếp từ file tài liệu của cô (DOCX / PDF / Ảnh)',
+    };
   }
 
   // custom_lessons

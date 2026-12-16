@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { CheckCircle2, HelpCircle, Lightbulb, RefreshCw, RotateCcw, Volume2, XCircle, Loader2, Sparkles } from 'lucide-react';
+import { CheckCircle2, Eye, HelpCircle, Lightbulb, Lock, RefreshCw, RotateCcw, Volume2, XCircle, Loader2, Sparkles } from 'lucide-react';
 import { Question, Subject } from '../types';
 import { MathVisual } from './MathVisual';
 import { speakEnglish } from '../utils/speech';
@@ -54,6 +54,8 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
   const [loadingHint, setLoadingHint] = useState(false);
 
   const [checking, setChecking] = useState(false);
+  const [wrongAttempts, setWrongAttempts] = useState(0);
+  const [revealedSolution, setRevealedSolution] = useState(false);
   const [resultState, setResultState] = useState<{
     status: 'idle' | 'correct' | 'wrong';
     message: string;
@@ -184,7 +186,16 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
     }
 
     if (isExactMatch) {
-      const stars = isCompleted ? 0 : usedHint ? 5 : 10;
+      if (revealedSolution) {
+        setResultState({
+          status: 'correct',
+          message:
+            'Con đã điền đúng kết quả sau khi xem đáp án. Vì đã mở đáp án trước đó nên câu này không cộng Sao vàng — con hãy bấm "Làm câu tương tự đổi số" bên dưới để tự chinh phục và nhận Sao nhé!',
+          starsJustEarned: 0,
+        });
+        return;
+      }
+      const stars = isCompleted ? 0 : usedHint || wrongAttempts > 0 ? 5 : 10;
       const congrats =
         stars > 0
           ? `Hoan hô con! Con làm hoàn toàn chính xác và nhận được +${stars} Sao vàng. 🌟`
@@ -204,7 +215,34 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
       return;
     }
 
-    // Not an exact match: send to Gemini AI Tutor for semantic check with 8s timeout and robust local fallback
+    const recordWrongAndBuildFeedback = (aiFeedback?: string) => {
+      const nextWrong = wrongAttempts + 1;
+      setWrongAttempts(nextWrong);
+      if (nextWrong >= 2) {
+        setUsedHint(true);
+      }
+
+      const defaultGentleMsg =
+        nextWrong === 1
+          ? 'Kết quả của con chưa chính xác lắm. Con hãy đọc kỹ lại đề bài, kiểm tra lại phép tính hoặc từ khóa quan trọng rồi tự làm lại nhé!'
+          : nextWrong === 2
+            ? 'Vẫn chưa đúng rồi, nhưng con sắp tìm ra đấy! Thầy/Cô đã mở Gợi ý từng bước bên dưới để con tự suy nghĩ và tính lại nhé.'
+            : 'Con đã thử 3 lần câu này! Nếu vẫn còn phân vân, con có thể bấm "Xem hướng dẫn & đáp án" để học cách làm, sau đó làm câu tương tự đổi số để nhận Sao vàng nhé.';
+
+      setResultState({
+        status: 'wrong',
+        message: aiFeedback && aiFeedback.trim() ? aiFeedback.trim() : defaultGentleMsg,
+      });
+      onRecordAttempt({
+        question,
+        studentAnswer: answerText,
+        isCorrect: false,
+        starsEarned: 0,
+        usedHint: usedHint || nextWrong >= 2,
+      });
+    };
+
+    // Not an exact match: send to Gemini AI Tutor for semantic check with 8s timeout and anti-leak fallback
     setChecking(true);
     try {
       const controller = new AbortController();
@@ -232,64 +270,65 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
       }
 
       if (data.isCorrect) {
-        const stars = isCompleted ? 0 : usedHint ? 5 : 10;
-        setResultState({
-          status: 'correct',
-          message: `${data.feedback}${stars > 0 ? ` (+${stars} Sao vàng 🌟)` : ''}`,
-          starsJustEarned: stars,
-        });
-        onRecordAttempt({
-          question,
-          studentAnswer: answerText,
-          isCorrect: true,
-          starsEarned: stars,
-          usedHint,
-        });
+        if (revealedSolution) {
+          setResultState({
+            status: 'correct',
+            message:
+              'Con đã điền đúng kết quả sau khi xem đáp án. Hãy bấm "Làm câu tương tự đổi số" để tự giải và nhận Sao vàng nhé!',
+            starsJustEarned: 0,
+          });
+        } else {
+          const stars = isCompleted ? 0 : usedHint || wrongAttempts > 0 ? 5 : 10;
+          setResultState({
+            status: 'correct',
+            message: `${data.feedback}${stars > 0 ? ` (+${stars} Sao vàng 🌟)` : ''}`,
+            starsJustEarned: stars,
+          });
+          onRecordAttempt({
+            question,
+            studentAnswer: answerText,
+            isCorrect: true,
+            starsEarned: stars,
+            usedHint,
+          });
+        }
       } else {
-        setResultState({
-          status: 'wrong',
-          message: data.feedback,
-        });
-        onRecordAttempt({
-          question,
-          studentAnswer: answerText,
-          isCorrect: false,
-          starsEarned: 0,
-          usedHint,
-        });
+        recordWrongAndBuildFeedback(typeof data.feedback === 'string' ? data.feedback : undefined);
       }
-    } catch (err) {
-      // Fallback if AI check times out or API rate-limit / quota reached (prevents infinite spinning)
+    } catch {
+      // Safe fallback when AI check times out or rate-limits: NEVER leak question.answer!
       const normUser = normalizeAnswer(answerText, question.subject);
       const normExpected = normalizeAnswer(question.answer, question.subject);
-      const isClose = normUser.includes(normExpected) || normExpected.includes(normUser);
+      const isClose =
+        normExpected.length > 0 &&
+        (normUser === normExpected ||
+          (question.type === 'essay_problem' && normUser.includes(normExpected)));
 
       if (isClose) {
-        const stars = isCompleted ? 0 : usedHint ? 5 : 10;
-        setResultState({
-          status: 'correct',
-          message: `Tuyệt vời! Đáp án của con rất chính xác. ${question.explanation} 🌟`,
-          starsJustEarned: stars,
-        });
-        onRecordAttempt({
-          question,
-          studentAnswer: answerText,
-          isCorrect: true,
-          starsEarned: stars,
-          usedHint,
-        });
+        if (revealedSolution) {
+          setResultState({
+            status: 'correct',
+            message:
+              'Con đã điền đúng sau khi xem đáp án. Hãy thử sức với câu tương tự đổi số bên dưới để nhận Sao vàng nhé!',
+            starsJustEarned: 0,
+          });
+        } else {
+          const stars = isCompleted ? 0 : usedHint || wrongAttempts > 0 ? 5 : 10;
+          setResultState({
+            status: 'correct',
+            message: `Tuyệt vời! Đáp án của con rất chính xác. ${question.explanation} 🌟`,
+            starsJustEarned: stars,
+          });
+          onRecordAttempt({
+            question,
+            studentAnswer: answerText,
+            isCorrect: true,
+            starsEarned: stars,
+            usedHint,
+          });
+        }
       } else {
-        setResultState({
-          status: 'wrong',
-          message: `Đáp án chuẩn của câu này là: "${question.answer}". ${question.explanation}`,
-        });
-        onRecordAttempt({
-          question,
-          studentAnswer: answerText,
-          isCorrect: false,
-          starsEarned: 0,
-          usedHint,
-        });
+        recordWrongAndBuildFeedback();
       }
     } finally {
       setChecking(false);
@@ -938,40 +977,112 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
         </div>
       )}
 
-      {/* AI Hint Box */}
-      {aiHint && (
-        <div className="mt-4 p-4 bg-amber-50/80 border border-amber-200 rounded-xl">
-          <div className="flex items-center gap-2 text-xs font-bold text-amber-900 mb-1">
+      {/* Progressive Step-by-Step Hint Box (unlocked manually or automatically after 2nd wrong try — never leaks answer) */}
+      {(aiHint || (wrongAttempts >= 2 && resultState.status !== 'correct' && question.hint)) && (
+        <div className="mt-4 p-4 bg-amber-50/80 border border-amber-200 rounded-xl space-y-1.5">
+          <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
             <Lightbulb className="w-4 h-4 text-amber-600" />
-            <span>Thầy/Cô AI gợi ý cho con (dùng gợi ý nhận +5 Sao khi làm đúng):</span>
+            <span>
+              {aiHint
+                ? 'Thầy/Cô AI gợi ý từng bước cho con (không lộ đáp án · tự làm đúng nhận +5 Sao):'
+                : 'Gợi ý từng bước (tự động mở sau lần thử 2 — con tự tính lại nhé):'}
+            </span>
           </div>
-          <p className="text-sm md:text-base text-amber-950 leading-relaxed whitespace-pre-line">{aiHint}</p>
+          <p className="text-sm md:text-base text-amber-950 leading-relaxed whitespace-pre-line">
+            {aiHint || question.hint}
+          </p>
         </div>
       )}
 
       {/* Grading & Feedback Box */}
       {resultState.status !== 'idle' && (
         <div
-          className={`mt-4 p-4 rounded-xl border ${
+          className={`mt-4 p-4 rounded-xl border space-y-3 ${
             resultState.status === 'correct'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
               : 'bg-rose-50 border-rose-200 text-rose-950'
           }`}
         >
-          <div className="flex items-center gap-2 font-bold text-sm mb-1.5">
-            {resultState.status === 'correct' ? (
-              <>
-                <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                <span className="text-emerald-800">Chính xác rồi! — Nhận xét của Thầy/Cô AI</span>
-              </>
-            ) : (
-              <>
-                <XCircle className="w-5 h-5 text-rose-600 shrink-0" />
-                <span className="text-rose-800">Chưa đúng lắm, con sửa lại cùng Thầy/Cô AI nhé!</span>
-              </>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-bold text-sm">
+              {resultState.status === 'correct' ? (
+                <>
+                  <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                  <span className="text-emerald-800">Chính xác rồi! — Nhận xét của Thầy/Cô AI</span>
+                </>
+              ) : (
+                <>
+                  <XCircle className="w-5 h-5 text-rose-600 shrink-0" />
+                  <span className="text-rose-800">Chưa đúng lắm, con tự suy nghĩ sửa lại nhé!</span>
+                </>
+              )}
+            </div>
+            {resultState.status === 'wrong' && (
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-white/80 border border-rose-200 text-[11px] font-bold text-rose-800">
+                <Lock className="w-3 h-3" />
+                {wrongAttempts < 3
+                  ? `Đáp án đang khóa · Lần thử ${wrongAttempts}/3`
+                  : 'Đã thử 3 lần · Có thể xem hướng dẫn'}
+              </span>
             )}
           </div>
+
           <p className="text-sm md:text-base leading-relaxed whitespace-pre-line">{resultState.message}</p>
+
+          {/* Anti-answer-peek progressive unlock after 3 wrong tries */}
+          {resultState.status === 'wrong' && wrongAttempts >= 3 && !revealedSolution && (
+            <div className="pt-2 border-t border-rose-200/80 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setRevealedSolution(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-rose-900 bg-white border border-rose-300 hover:bg-rose-100 rounded-xl cursor-pointer"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>Xem hướng dẫn &amp; đáp án (sẽ không cộng Sao câu này)</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleGenerateSimilar}
+                disabled={loadingSimilar}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl cursor-pointer disabled:opacity-50"
+              >
+                {loadingSimilar ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                <span>Làm câu tương tự đổi số</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Revealed Solution Box (only shown if student explicitly unlocked after 3 wrong tries) */}
+      {revealedSolution && (
+        <div className="mt-4 p-4 bg-indigo-50 border border-indigo-200 rounded-xl space-y-2.5">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-xs font-extrabold text-indigo-900 flex items-center gap-1.5">
+              <Eye className="w-4 h-4 text-indigo-600" />
+              <span>Hướng dẫn cách làm &amp; Đáp án chuẩn</span>
+            </span>
+            <span className="text-[11px] font-semibold text-indigo-700">
+              Hãy làm câu tương tự đổi số để tự chinh phục &amp; nhận Sao vàng!
+            </span>
+          </div>
+          <p className="text-sm font-bold text-slate-900">
+            Đáp án chuẩn: <span className="text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded">{question.answer}</span>
+          </p>
+          {question.explanation && (
+            <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">{question.explanation}</p>
+          )}
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={handleGenerateSimilar}
+              disabled={loadingSimilar}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl cursor-pointer disabled:opacity-50"
+            >
+              {loadingSimilar ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+              <span>🔄 Làm câu tương tự đổi số để nhận Sao vàng</span>
+            </button>
+          </div>
         </div>
       )}
 

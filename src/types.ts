@@ -125,6 +125,7 @@ export interface ScannedWorksheet {
   subject: Subject;
   createdAt: string;
   summary?: string;
+  sourceFileName?: string;
   imageThumbnail?: string;
   questions: Question[];
 }
@@ -252,9 +253,12 @@ export type ContestExamType =
   | 'final_hk1'
   | 'midterm_hk2'
   | 'final_hk2'
-  | 'custom_lessons';
+  | 'custom_lessons'
+  | 'from_file';
 
 export type ContestAssignTarget = 'all' | 'class' | 'student_group' | 'individual';
+
+export type ContestAnswerReviewMode = 'hints_only' | 'score_only' | 'full_after_submit';
 
 export interface ContestItem {
   id: string;
@@ -262,8 +266,13 @@ export interface ContestItem {
   subject: Subject;
   examType?: ContestExamType;
   scopeLabel?: string;
+  sourceFileName?: string;
   difficultyFilter?: 'all' | 'basic' | 'advanced';
   durationMinutes?: number;
+  /** Controls whether students see correct answers immediately after submitting */
+  answerReviewMode?: ContestAnswerReviewMode;
+  /** Optional: automatically unlock full answers once endDate has passed */
+  revealAnswersAfterDeadline?: boolean;
   teacherId: string;
   teacherName: string;
   assignTargetType?: ContestAssignTarget;
@@ -276,6 +285,19 @@ export interface ContestItem {
   questions: Question[];
   participantsCount: number;
   createdAt?: string;
+}
+
+export interface PublicAnnouncement {
+  id: string;
+  contestId: string;
+  title: string;
+  subject: Subject;
+  targetLabel: string;
+  teacherName: string;
+  questionCount: number;
+  durationMinutes: number;
+  endDate: string;
+  createdAt: string;
 }
 
 export interface ContestSubmissionRecord {

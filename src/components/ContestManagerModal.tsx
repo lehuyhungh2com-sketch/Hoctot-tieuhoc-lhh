@@ -6,12 +6,15 @@ import {
   Check,
   Clock,
   Copy,
+  FileUp,
   ListPlus,
+  MessageSquareShare,
   Play,
   Plus,
   Printer,
   School,
   Search,
+  Shield,
   Sparkles,
   UserCheck,
   UserMinus,
@@ -32,13 +35,17 @@ import {
 import { createManagedAuthAccount, db } from '../firebase';
 import {
   Classroom,
+  ContestAnswerReviewMode,
   ContestAssignTarget,
   ContestExamType,
   ContestItem,
   ContestSubmissionRecord,
+  Question,
   Subject,
   UserAccount,
 } from '../types';
+import { FileExamQuestionEditor } from './FileExamQuestionEditor';
+import { ZaloMessageModal, ZaloTemplateMode } from './ZaloMessageModal';
 import { ALL_ENGLISH_LESSONS, ALL_MATH_LESSONS, ALL_VIETNAMESE_LESSONS } from '../data/curriculum';
 import {
   DEFAULT_STUDENT_PASSWORD,
@@ -50,13 +57,16 @@ import {
   parseDateVNToIso,
 } from '../utils/authHelpers';
 import {
+  ANSWER_REVIEW_MODE_OPTIONS,
   EXAM_TYPE_OPTIONS,
   buildExamQuestionPool,
   canStudentAccessContest,
+  getAnswerReviewModeShortLabel,
   getAssignTargetSummary,
   getExamTypeShortLabel,
   getLessonsForExamScope,
 } from '../utils/contestHelpers';
+import { syncPublicContestAnnouncement } from '../utils/announcementSync';
 
 interface ContestManagerModalProps {
   isOpen: boolean;
@@ -115,6 +125,15 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
   const [contestEndDate, setContestEndDate] = useState<string>(
     new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)
   );
+  const [importedQuestions, setImportedQuestions] = useState<Question[]>([]);
+  const [importedSourceFiles, setImportedSourceFiles] = useState<string[]>([]);
+  const [answerReviewMode, setAnswerReviewMode] = useState<ContestAnswerReviewMode>('hints_only');
+  const [revealAnswersAfterDeadline, setRevealAnswersAfterDeadline] = useState<boolean>(true);
+  const [zaloModalState, setZaloModalState] = useState<{
+    contest: ContestItem;
+    mode: ZaloTemplateMode;
+  } | null>(null);
+  const [lastCreatedContest, setLastCreatedContest] = useState<ContestItem | null>(null);
 
   // Flexible Assignment Target state
   const [assignTargetType, setAssignTargetType] = useState<ContestAssignTarget>('class');
@@ -761,22 +780,41 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
     if (!contestTitle.trim() || !currentUser) return;
     setNotice(null);
 
-    if (examScopePreview.matchedLessons.length === 0) {
-      setNotice({ type: 'err', text: 'Vui lòng chọn ít nhất 1 bài học hoặc chuyên đề để tạo đề thi.' });
-      return;
-    }
+    let pickedQuestions: Question[] = [];
+    let resolvedScopeLabel = examScopePreview.scopeLabel;
 
-    const pickedQuestions = buildExamQuestionPool(
-      examScopePreview.matchedLessons,
-      difficultyFilter,
-      questionCount
-    );
-    if (pickedQuestions.length === 0) {
-      setNotice({
-        type: 'err',
-        text: 'Không tìm thấy câu hỏi phù hợp mức độ đã chọn trong phạm vi này. Thầy/cô hãy chọn "Kết hợp Cơ bản & Nâng cao" hoặc mở rộng phạm vi bài học.',
-      });
-      return;
+    if (examType === 'from_file') {
+      if (importedQuestions.length === 0) {
+        setNotice({
+          type: 'err',
+          text: 'Vui lòng tải file đề (DOCX, PDF, TXT, Ảnh) và bấm "Đọc file & Tách câu hỏi bằng AI" trước khi phát đề.',
+        });
+        return;
+      }
+      // Strip undefined optional fields so Firestore accepts the payload cleanly
+      pickedQuestions = JSON.parse(JSON.stringify(importedQuestions)) as Question[];
+      resolvedScopeLabel =
+        importedSourceFiles.length > 0
+          ? `Đề từ file: ${importedSourceFiles.join(', ')}`
+          : 'Đề tạo từ file tài liệu của cô';
+    } else {
+      if (examScopePreview.matchedLessons.length === 0) {
+        setNotice({ type: 'err', text: 'Vui lòng chọn ít nhất 1 bài học hoặc chuyên đề để tạo đề thi.' });
+        return;
+      }
+
+      pickedQuestions = buildExamQuestionPool(
+        examScopePreview.matchedLessons,
+        difficultyFilter,
+        questionCount
+      );
+      if (pickedQuestions.length === 0) {
+        setNotice({
+          type: 'err',
+          text: 'Không tìm thấy câu hỏi phù hợp mức độ đã chọn trong phạm vi này. Thầy/cô hãy chọn "Kết hợp Cơ bản & Nâng cao" hoặc mở rộng phạm vi bài học.',
+        });
+        return;
+      }
     }
 
     // Resolve flexible assignment target
@@ -820,9 +858,15 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
         title: contestTitle.trim(),
         subject: contestSubject,
         examType,
-        scopeLabel: examScopePreview.scopeLabel,
-        difficultyFilter,
+        scopeLabel: resolvedScopeLabel,
+        ...(examType === 'from_file' && importedSourceFiles.length > 0
+          ? { sourceFileName: importedSourceFiles.join(', ') }
+          : {}),
+        difficultyFilter: examType === 'from_file' ? 'all' : difficultyFilter,
         durationMinutes,
+        answerReviewMode,
+        revealAnswersAfterDeadline:
+          answerReviewMode === 'full_after_submit' ? false : revealAnswersAfterDeadline,
         teacherId: currentUser.uid,
         teacherName: currentUser.name,
         assignTargetType,
@@ -839,18 +883,28 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
 
       const docRef = await addDoc(collection(db, 'contests'), newContest);
       const created: ContestItem = { id: docRef.id, ...newContest };
+      // Publish privacy-safe reminder to LoginScreen announcement board
+      await syncPublicContestAnnouncement(created);
+
       setContests((prev) => [created, ...prev]);
+      setLastCreatedContest(created);
       setContestTitle('');
       setAssignedStudentIds([]);
       setIndividualStudentId('');
+      setImportedQuestions([]);
+      setImportedSourceFiles([]);
       setCreatingContest(false);
       setNotice({
         type: 'ok',
-        text: `Đã phát đề "${created.title}" (${pickedQuestions.length} câu · ${durationMinutes} phút) tới ${getAssignTargetSummary(created)}!`,
+        text: `Đã phát đề "${created.title}" (${pickedQuestions.length} câu · ${durationMinutes} phút) tới ${getAssignTargetSummary(created)}! Hệ thống đã tự động tạo thông báo nhắc học sinh trên phần mềm.`,
       });
     } catch (err) {
       setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
     }
+  };
+
+  const getAssignedStudentsForContest = (contest: ContestItem): UserAccount[] => {
+    return students.filter((st) => canStudentAccessContest(contest, st));
   };
 
   // Strict authorization scoping for students (class, group, individual, or all)
@@ -958,13 +1012,25 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
           {notice && (
             <div
-              className={`p-3.5 rounded-xl text-xs font-medium ${
+              className={`p-3.5 rounded-xl text-xs font-medium flex flex-wrap items-center justify-between gap-2 ${
                 notice.type === 'ok'
                   ? 'bg-emerald-50 border border-emerald-200 text-emerald-900'
                   : 'bg-rose-50 border border-rose-200 text-rose-700'
               }`}
             >
-              {notice.text}
+              <span>{notice.text}</span>
+              {notice.type === 'ok' && lastCreatedContest && activeTab === 'contests' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setZaloModalState({ contest: lastCreatedContest, mode: 'announce' })
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-lg cursor-pointer shrink-0"
+                >
+                  <MessageSquareShare className="w-3.5 h-3.5" />
+                  <span>Tạo tin nhắn gửi nhóm Zalo ngay</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -1667,17 +1733,30 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                         <span>Tạo Kỳ Thi &amp; Giao Bài Linh Hoạt</span>
                       </h3>
                       <p className="text-xs text-sky-800/80">
-                        Tạo đề theo chuyên đề, từ bài đến bài, giữa kỳ, cuối kỳ và giao cho cả lớp, nhóm học sinh hoặc từng em riêng lẻ.
+                        Tạo đề từ kho SGK (chuyên đề, từ bài đến bài, giữa kỳ, cuối kỳ) hoặc tải trực tiếp file đề Word (.docx), PDF, Ảnh của cô để giao cho lớp.
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setCreatingContest(!creatingContest)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-xl cursor-pointer shadow-xs"
-                    >
-                      <Plus className="w-4 h-4" />
-                      <span>{creatingContest ? 'Đóng form tạo đề' : 'Tạo kỳ thi mới'}</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExamType('from_file');
+                          setCreatingContest(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-indigo-900 bg-indigo-100 hover:bg-indigo-200 border border-indigo-200 rounded-xl cursor-pointer"
+                      >
+                        <FileUp className="w-4 h-4 text-indigo-700" />
+                        <span>Tạo đề từ File (DOCX / PDF / Ảnh)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCreatingContest(!creatingContest)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-xl cursor-pointer shadow-xs"
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span>{creatingContest ? 'Đóng form tạo đề' : 'Tạo kỳ thi mới'}</span>
+                      </button>
+                    </div>
                   </div>
 
                   {creatingContest && (
@@ -1893,52 +1972,87 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                             </div>
                           )}
 
+                          {examType === 'from_file' && (
+                            <FileExamQuestionEditor
+                              subject={contestSubject}
+                              questions={importedQuestions}
+                              sourceFileNames={importedSourceFiles}
+                              onChangeQuestions={setImportedQuestions}
+                              onChangeSourceFileNames={setImportedSourceFiles}
+                              onAutoFillMetadata={({ title, subject }) => {
+                                if (title && !contestTitle.trim()) {
+                                  setContestTitle(title);
+                                }
+                                if (subject) {
+                                  setContestSubject(subject);
+                                }
+                              }}
+                            />
+                          )}
+
                           {/* Live bank summary */}
                           <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
                             <span className="text-slate-600">
-                              Phạm vi: <strong className="text-slate-900">{examScopePreview.scopeLabel}</strong>
+                              Phạm vi:{' '}
+                              <strong className="text-slate-900">
+                                {examType === 'from_file'
+                                  ? importedSourceFiles.length > 0
+                                    ? `Đề từ file: ${importedSourceFiles.join(', ')}`
+                                    : 'Chưa tải file đề thi'
+                                  : examScopePreview.scopeLabel}
+                              </strong>
                             </span>
                             <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 font-bold border border-emerald-200">
-                              {examScopePreview.matchedLessons.length} bài học · {examScopePreview.availableCount} câu hỏi khả dụng
+                              {examType === 'from_file'
+                                ? `${importedQuestions.length} câu hỏi đã sẵn sàng phát đề`
+                                : `${examScopePreview.matchedLessons.length} bài học · ${examScopePreview.availableCount} câu hỏi khả dụng`}
                             </span>
                           </div>
                         </div>
                       </div>
 
                       {/* Step 3: Exam Config (Count, Difficulty, Duration, Due Date) */}
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                        <div>
-                          <label className="block text-xs font-bold text-slate-700 mb-1">
-                            Số câu hỏi
-                          </label>
-                          <select
-                            value={questionCount}
-                            onChange={(e) => setQuestionCount(Number(e.target.value))}
-                            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none"
-                          >
-                            {[5, 8, 10, 12, 15, 20, 25, 30].map((n) => (
-                              <option key={n} value={n}>
-                                {n} câu hỏi
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                        <div>
-                          <label className="block text-xs font-bold text-slate-700 mb-1">
-                            Mức độ kiến thức
-                          </label>
-                          <select
-                            value={difficultyFilter}
-                            onChange={(e) =>
-                              setDifficultyFilter(e.target.value as 'all' | 'basic' | 'advanced')
-                            }
-                            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none"
-                          >
-                            <option value="all">Kết hợp Cơ bản &amp; Nâng cao</option>
-                            <option value="basic">Chỉ Cơ bản (Ôn tập / Phụ đạo)</option>
-                            <option value="advanced">Chỉ Nâng cao (Bồi dưỡng HSG)</option>
-                          </select>
-                        </div>
+                      <div
+                        className={`grid grid-cols-2 ${
+                          examType === 'from_file' ? 'sm:grid-cols-2' : 'sm:grid-cols-4'
+                        } gap-3`}
+                      >
+                        {examType !== 'from_file' && (
+                          <>
+                            <div>
+                              <label className="block text-xs font-bold text-slate-700 mb-1">
+                                Số câu hỏi
+                              </label>
+                              <select
+                                value={questionCount}
+                                onChange={(e) => setQuestionCount(Number(e.target.value))}
+                                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none"
+                              >
+                                {[5, 8, 10, 12, 15, 20, 25, 30].map((n) => (
+                                  <option key={n} value={n}>
+                                    {n} câu hỏi
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-xs font-bold text-slate-700 mb-1">
+                                Mức độ kiến thức
+                              </label>
+                              <select
+                                value={difficultyFilter}
+                                onChange={(e) =>
+                                  setDifficultyFilter(e.target.value as 'all' | 'basic' | 'advanced')
+                                }
+                                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none"
+                              >
+                                <option value="all">Kết hợp Cơ bản &amp; Nâng cao</option>
+                                <option value="basic">Chỉ Cơ bản (Ôn tập / Phụ đạo)</option>
+                                <option value="advanced">Chỉ Nâng cao (Bồi dưỡng HSG)</option>
+                              </select>
+                            </div>
+                          </>
+                        )}
                         <div>
                           <label className="block text-xs font-bold text-slate-700 mb-1">
                             Thời gian làm bài
@@ -1948,7 +2062,7 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                             onChange={(e) => setDurationMinutes(Number(e.target.value))}
                             className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none"
                           >
-                            {[10, 15, 20, 30, 40, 45].map((m) => (
+                            {[10, 15, 20, 30, 40, 45, 60].map((m) => (
                               <option key={m} value={m}>
                                 {m} phút
                               </option>
@@ -1966,6 +2080,45 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                             className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none"
                           />
                         </div>
+                      </div>
+
+                      {/* Anti-answer-peek / Answer Review Mode Selector */}
+                      <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-2.5">
+                        <label className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                          <Shield className="w-4 h-4 text-indigo-600" />
+                          <span>Chế độ hiển thị đáp án sau khi học sinh nộp bài (Chống chép đáp án)</span>
+                        </label>
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                          {ANSWER_REVIEW_MODE_OPTIONS.map((opt) => {
+                            const active = answerReviewMode === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => setAnswerReviewMode(opt.id)}
+                                className={`text-left p-3 rounded-xl border transition-all cursor-pointer space-y-1 ${
+                                  active
+                                    ? 'bg-indigo-50 border-indigo-500 ring-1 ring-indigo-300'
+                                    : 'bg-slate-50/70 border-slate-200 hover:border-indigo-300'
+                                }`}
+                              >
+                                <div className="text-xs font-bold text-slate-900">{opt.shortLabel}</div>
+                                <p className="text-[11px] text-slate-600 leading-snug">{opt.description}</p>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {answerReviewMode !== 'full_after_submit' && (
+                          <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-1">
+                            <input
+                              type="checkbox"
+                              checked={revealAnswersAfterDeadline}
+                              onChange={(e) => setRevealAnswersAfterDeadline(e.target.checked)}
+                              className="rounded border-slate-300 text-indigo-600"
+                            />
+                            <span>Tự động mở đáp án &amp; lời giải sau khi hết hạn nộp bài ({formatDateVN(contestEndDate)})</span>
+                          </label>
+                        )}
                       </div>
 
                       {/* Step 4: Flexible Assignment Target (Class / Student Group / Individual / All) */}
@@ -2176,6 +2329,9 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                                 <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-amber-100 text-amber-900">
                                   {getAssignTargetSummary(c)}
                                 </span>
+                                <span className="px-2.5 py-0.5 rounded text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                                  🛡️ {getAnswerReviewModeShortLabel(c.answerReviewMode)}
+                                </span>
                                 {myBestSub && (
                                   <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-100 text-emerald-800">
                                     ✓ Đã thi: {Math.round((myBestSub.score / Math.max(1, myBestSub.total)) * 100) / 10}/10 điểm
@@ -2192,16 +2348,29 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
 
                             <div className="flex flex-wrap items-center gap-2 shrink-0">
                               {canManage && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setExpandedResultsContestId(showResults ? null : c.id)
-                                  }
-                                  className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-xl cursor-pointer"
-                                >
-                                  <BarChart3 className="w-3.5 h-3.5" />
-                                  <span>Kết quả ({contestSubs.length})</span>
-                                </button>
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setZaloModalState({ contest: c, mode: 'announce' })
+                                    }
+                                    className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-xl cursor-pointer"
+                                    title="Tạo tin nhắn thông báo gửi nhóm Zalo lớp"
+                                  >
+                                    <MessageSquareShare className="w-3.5 h-3.5" />
+                                    <span>Gửi Zalo</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedResultsContestId(showResults ? null : c.id)
+                                    }
+                                    className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-xl cursor-pointer"
+                                  >
+                                    <BarChart3 className="w-3.5 h-3.5" />
+                                    <span>Kết quả ({contestSubs.length})</span>
+                                  </button>
+                                </>
                               )}
                               {onPrintContest && (
                                 <button
@@ -2245,10 +2414,22 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
 
                           {/* Teacher Submission Results Table */}
                           {canManage && showResults && (
-                            <div className="mt-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
-                              <h5 className="text-xs font-bold text-slate-800">
-                                Thống kê bài nộp học sinh ({contestSubs.length} lượt nộp)
-                              </h5>
+                            <div className="mt-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <h5 className="text-xs font-bold text-slate-800">
+                                  Thống kê bài nộp học sinh ({contestSubs.length} lượt nộp)
+                                </h5>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setZaloModalState({ contest: c, mode: 'remind_missing' })
+                                  }
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg cursor-pointer"
+                                >
+                                  <MessageSquareShare className="w-3.5 h-3.5" />
+                                  <span>Tạo tin nhắn Zalo nhắc HS chưa nộp</span>
+                                </button>
+                              </div>
                               {contestSubs.length === 0 ? (
                                 <p className="text-xs text-slate-500">
                                   Chưa có học sinh nào nộp bài cho kỳ thi này.
@@ -2312,13 +2493,34 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
       </div>
   );
 
+  const zaloModal = (
+    <ZaloMessageModal
+      isOpen={Boolean(zaloModalState)}
+      onClose={() => setZaloModalState(null)}
+      contest={zaloModalState?.contest || null}
+      initialMode={zaloModalState?.mode || 'announce'}
+      assignedStudents={
+        zaloModalState ? getAssignedStudentsForContest(zaloModalState.contest) : []
+      }
+      submissions={submissions}
+    />
+  );
+
   if (embedded) {
-    return panelBody;
+    return (
+      <>
+        {panelBody}
+        {zaloModal}
+      </>
+    );
   }
 
   return (
-    <div className="no-print fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-      {panelBody}
-    </div>
+    <>
+      <div className="no-print fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+        {panelBody}
+      </div>
+      {zaloModal}
+    </>
   );
 };
