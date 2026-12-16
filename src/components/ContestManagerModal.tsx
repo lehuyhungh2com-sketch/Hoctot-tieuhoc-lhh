@@ -6,16 +6,25 @@ import {
   Check,
   Clock,
   Copy,
+  CopyPlus,
+  Download,
+  Edit3,
+  FileSpreadsheet,
+  FileText,
   FileUp,
   ListPlus,
+  Lock,
   MessageSquareShare,
   Play,
   Plus,
   Printer,
+  ScanLine,
   School,
   Search,
   Shield,
+  ShieldCheck,
   Sparkles,
+  Unlock,
   UserCheck,
   UserMinus,
   UserPlus,
@@ -45,6 +54,7 @@ import {
   UserAccount,
 } from '../types';
 import { FileExamQuestionEditor } from './FileExamQuestionEditor';
+import { ParentQuickReportModal } from './ParentQuickReportModal';
 import { ZaloMessageModal, ZaloTemplateMode } from './ZaloMessageModal';
 import { ALL_ENGLISH_LESSONS, ALL_MATH_LESSONS, ALL_VIETNAMESE_LESSONS } from '../data/curriculum';
 import {
@@ -67,6 +77,7 @@ import {
   getLessonsForExamScope,
 } from '../utils/contestHelpers';
 import { syncPublicContestAnnouncement } from '../utils/announcementSync';
+import { exportClassSummaryToCsv, exportContestScoresToCsv } from '../utils/exportScores';
 
 interface ContestManagerModalProps {
   isOpen: boolean;
@@ -75,7 +86,9 @@ interface ContestManagerModalProps {
   onOpenTestContest: (contest: ContestItem) => void;
   onPrintContest?: (contest: ContestItem) => void;
   embedded?: boolean;
-  initialTab?: 'classes' | 'students' | 'contests';
+  initialTab?: 'classes' | 'students' | 'contests' | 'scanner';
+  worksheetScannerContent?: React.ReactNode;
+  onOpenParentSettings?: () => void;
 }
 
 interface CreatedCredentialRow {
@@ -97,11 +110,13 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
   onPrintContest,
   embedded = false,
   initialTab,
+  worksheetScannerContent,
+  onOpenParentSettings,
 }) => {
   const canManage = currentUser?.role === 'teacher' || currentUser?.role === 'admin';
   const isAdmin = currentUser?.role === 'admin';
 
-  const [activeTab, setActiveTab] = useState<'classes' | 'students' | 'contests'>(
+  const [activeTab, setActiveTab] = useState<'classes' | 'students' | 'contests' | 'scanner'>(
     initialTab || (canManage ? 'classes' : 'contests')
   );
   const [contests, setContests] = useState<ContestItem[]>([]);
@@ -134,6 +149,16 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
     mode: ZaloTemplateMode;
   } | null>(null);
   const [lastCreatedContest, setLastCreatedContest] = useState<ContestItem | null>(null);
+
+  // Edit / Lock / Duplicate contest state & Per-student Parent Report state
+  const [editingContestId, setEditingContestId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editEndDate, setEditEndDate] = useState('');
+  const [editDuration, setEditDuration] = useState(20);
+  const [editReviewMode, setEditReviewMode] = useState<ContestAnswerReviewMode>('hints_only');
+  const [editRevealAfterDeadline, setEditRevealAfterDeadline] = useState(true);
+  const [contestActionBusyId, setContestActionBusyId] = useState<string | null>(null);
+  const [reportStudent, setReportStudent] = useState<UserAccount | null>(null);
 
   // Flexible Assignment Target state
   const [assignTargetType, setAssignTargetType] = useState<ContestAssignTarget>('class');
@@ -907,6 +932,96 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
     return students.filter((st) => canStudentAccessContest(contest, st));
   };
 
+  const startEditContest = (contest: ContestItem) => {
+    setEditingContestId(contest.id);
+    setEditTitle(contest.title);
+    setEditEndDate(contest.endDate || new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10));
+    setEditDuration(contest.durationMinutes || 20);
+    setEditReviewMode(contest.answerReviewMode || 'hints_only');
+    setEditRevealAfterDeadline(Boolean(contest.revealAnswersAfterDeadline));
+  };
+
+  const handleSaveEditedContest = async (e: React.FormEvent, contest: ContestItem) => {
+    e.preventDefault();
+    if (!editTitle.trim()) return;
+    setContestActionBusyId(contest.id);
+    setNotice(null);
+    try {
+      const updates: Partial<ContestItem> = {
+        title: editTitle.trim(),
+        endDate: editEndDate,
+        durationMinutes: editDuration,
+        answerReviewMode: editReviewMode,
+        revealAnswersAfterDeadline: editRevealAfterDeadline,
+      };
+      await updateDoc(doc(db, 'contests', contest.id), updates);
+      const updatedContest: ContestItem = { ...contest, ...updates };
+      await syncPublicContestAnnouncement(updatedContest);
+      setContests((prev) => prev.map((item) => (item.id === contest.id ? updatedContest : item)));
+      setEditingContestId(null);
+      setNotice({ type: 'ok', text: `Đã cập nhật thông tin kỳ thi "${updatedContest.title}".` });
+    } catch (err) {
+      setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
+    } finally {
+      setContestActionBusyId(null);
+    }
+  };
+
+  const handleToggleLockContest = async (contest: ContestItem) => {
+    setContestActionBusyId(contest.id);
+    setNotice(null);
+    try {
+      const nextLocked = !contest.isLocked;
+      await updateDoc(doc(db, 'contests', contest.id), { isLocked: nextLocked });
+      setContests((prev) =>
+        prev.map((item) => (item.id === contest.id ? { ...item, isLocked: nextLocked } : item))
+      );
+      setNotice({
+        type: 'ok',
+        text: nextLocked
+          ? `Đã khóa đề "${contest.title}" — học sinh không thể nộp thêm bài mới.`
+          : `Đã mở lại đề "${contest.title}" cho học sinh vào làm bài.`,
+      });
+    } catch (err) {
+      setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
+    } finally {
+      setContestActionBusyId(null);
+    }
+  };
+
+  const handleDuplicateContest = async (contest: ContestItem) => {
+    if (!currentUser) return;
+    setContestActionBusyId(contest.id);
+    setNotice(null);
+    try {
+      const { id: _oldId, ...rest } = contest;
+      const clonedPayload: Omit<ContestItem, 'id'> = {
+        ...rest,
+        title: `${contest.title} (Bản sao)`,
+        teacherId: currentUser.uid,
+        teacherName: currentUser.name,
+        isLocked: false,
+        startDate: new Date().toISOString().slice(0, 10),
+        endDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+        participantsCount: 0,
+        createdAt: new Date().toISOString(),
+      };
+      const docRef = await addDoc(collection(db, 'contests'), clonedPayload);
+      const created: ContestItem = { id: docRef.id, ...clonedPayload };
+      await syncPublicContestAnnouncement(created);
+      setContests((prev) => [created, ...prev]);
+      setLastCreatedContest(created);
+      setNotice({
+        type: 'ok',
+        text: `Đã nhân bản thành công đề "${created.title}"! Thầy/cô có thể bấm "Sửa" để đổi tên hoặc hạn nộp.`,
+      });
+    } catch (err) {
+      setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
+    } finally {
+      setContestActionBusyId(null);
+    }
+  };
+
   // Strict authorization scoping for students (class, group, individual, or all)
   const filteredContests = contests.filter((c) => canStudentAccessContest(c, currentUser));
 
@@ -1006,6 +1121,20 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
             <Clock className="w-4 h-4" />
             <span>Kỳ thi &amp; Bài tập lớp ({filteredContests.length})</span>
           </button>
+          {canManage && worksheetScannerContent && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('scanner')}
+              className={`px-4 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 ${
+                activeTab === 'scanner'
+                  ? 'bg-white text-sky-700 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <ScanLine className="w-4 h-4" />
+              <span>Quét phiếu bài tập</span>
+            </button>
+          )}
         </div>
 
         {/* Body */}
@@ -1666,6 +1795,20 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                         </option>
                       ))}
                     </select>
+                    <button
+                      type="button"
+                      disabled={filteredStudentDirectory.length === 0}
+                      onClick={() => {
+                        const clsObj = classes.find((cl) => cl.id === studentListClassFilter);
+                        const label = clsObj ? clsObj.name : 'Toàn bộ học sinh';
+                        exportClassSummaryToCsv(label, filteredStudentDirectory, submissions);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-emerald-900 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl cursor-pointer disabled:opacity-50"
+                      title="Xuất bảng tổng hợp học tập và điểm thi đua ra file Excel (.csv)"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+                      <span>Xuất Excel (.csv)</span>
+                    </button>
                   </div>
                 </div>
 
@@ -1683,6 +1826,7 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                           <th className="py-2.5 px-3">Trường học</th>
                           <th className="py-2.5 px-3">Tên đăng nhập</th>
                           <th className="py-2.5 px-3">Xếp vào lớp</th>
+                          <th className="py-2.5 px-3 text-right">Báo cáo tuần</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 bg-white">
@@ -1711,6 +1855,17 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                                 ))}
                               </select>
                             </td>
+                            <td className="py-2.5 px-3 text-right">
+                              <button
+                                type="button"
+                                onClick={() => setReportStudent(st)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-lg cursor-pointer"
+                                title="Tạo phiếu nhận xét tuần gửi Zalo Phụ huynh"
+                              >
+                                <FileText className="w-3 h-3" />
+                                <span>Phiếu gửi PH</span>
+                              </button>
+                            </td>
                           </tr>
                         ))}
                       </tbody>
@@ -1737,6 +1892,27 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
+                      {onOpenParentSettings && (
+                        <button
+                          type="button"
+                          onClick={onOpenParentSettings}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-xl cursor-pointer"
+                          title="Quản lý báo cáo, sao lưu và chế độ hiển thị Thông tư 27/2020"
+                        >
+                          <ShieldCheck className="w-4 h-4 text-amber-600" />
+                          <span>Góc Phụ Huynh &amp; Cài đặt</span>
+                        </button>
+                      )}
+                      {worksheetScannerContent && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('scanner')}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-sky-900 bg-white hover:bg-sky-100 border border-sky-300 rounded-xl cursor-pointer"
+                        >
+                          <ScanLine className="w-4 h-4 text-sky-600" />
+                          <span>Quét phiếu bài tập</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -2332,6 +2508,12 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                                 <span className="px-2.5 py-0.5 rounded text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
                                   🛡️ {getAnswerReviewModeShortLabel(c.answerReviewMode)}
                                 </span>
+                                {c.isLocked && (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded text-[11px] font-bold bg-rose-100 text-rose-800">
+                                    <Lock className="w-3 h-3" />
+                                    Đã khóa nộp bài
+                                  </span>
+                                )}
                                 {myBestSub && (
                                   <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-100 text-emerald-800">
                                     ✓ Đã thi: {Math.round((myBestSub.score / Math.max(1, myBestSub.total)) * 100) / 10}/10 điểm
@@ -2346,9 +2528,51 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                               )}
                             </div>
 
-                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                               {canManage && (
                                 <>
+                                  <button
+                                    type="button"
+                                    disabled={contestActionBusyId === c.id}
+                                    onClick={() =>
+                                      editingContestId === c.id
+                                        ? setEditingContestId(null)
+                                        : startEditContest(c)
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-xl cursor-pointer disabled:opacity-50"
+                                    title="Chỉnh sửa tên, hạn nộp, thời gian hoặc chế độ hiện đáp án"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                    <span>Sửa</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={contestActionBusyId === c.id}
+                                    onClick={() => handleToggleLockContest(c)}
+                                    className={`inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold rounded-xl border cursor-pointer disabled:opacity-50 ${
+                                      c.isLocked
+                                        ? 'text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border-emerald-200'
+                                        : 'text-rose-800 bg-rose-50 hover:bg-rose-100 border-rose-200'
+                                    }`}
+                                    title={c.isLocked ? 'Mở lại đề cho học sinh làm' : 'Khóa đề tạm ngừng nhận bài nộp'}
+                                  >
+                                    {c.isLocked ? (
+                                      <Unlock className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <Lock className="w-3.5 h-3.5" />
+                                    )}
+                                    <span>{c.isLocked ? 'Mở đề' : 'Khóa đề'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={contestActionBusyId === c.id}
+                                    onClick={() => handleDuplicateContest(c)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-xl cursor-pointer disabled:opacity-50"
+                                    title="Nhân bản nhanh đề thi này thành một bản mới"
+                                  >
+                                    <CopyPlus className="w-3.5 h-3.5" />
+                                    <span>Nhân bản</span>
+                                  </button>
                                   <button
                                     type="button"
                                     onClick={() =>
@@ -2388,17 +2612,120 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                               )}
                               <button
                                 type="button"
+                                disabled={!canManage && Boolean(c.isLocked)}
                                 onClick={() => {
                                   onOpenTestContest(c);
                                   onClose();
                                 }}
-                                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-xl cursor-pointer shadow-xs"
+                                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-xl cursor-pointer shadow-xs disabled:opacity-45 disabled:cursor-not-allowed"
                               >
                                 <Play className="w-3.5 h-3.5 fill-white" />
-                                <span>{canManage ? 'Làm thử' : myBestSub ? 'Thi lại' : 'Vào Thi Ngay'}</span>
+                                <span>
+                                  {!canManage && c.isLocked
+                                    ? 'Đã khóa đề'
+                                    : canManage
+                                      ? 'Làm thử'
+                                      : myBestSub
+                                        ? 'Thi lại'
+                                        : 'Vào Thi Ngay'}
+                                </span>
                               </button>
                             </div>
                           </div>
+
+                          {/* Inline Quick Edit Drawer for Teachers */}
+                          {canManage && editingContestId === c.id && (
+                            <form
+                              onSubmit={(e) => handleSaveEditedContest(e, c)}
+                              className="p-4 bg-sky-50/70 border border-sky-200 rounded-xl space-y-3"
+                            >
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                <div className="sm:col-span-2">
+                                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                    Tên kỳ thi / bài tập
+                                  </label>
+                                  <input
+                                    type="text"
+                                    required
+                                    value={editTitle}
+                                    onChange={(e) => setEditTitle(e.target.value)}
+                                    className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:border-sky-600 focus:outline-none"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                    Hạn nộp bài
+                                  </label>
+                                  <input
+                                    type="date"
+                                    value={editEndDate}
+                                    onChange={(e) => setEditEndDate(e.target.value)}
+                                    className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:border-sky-600 focus:outline-none"
+                                  />
+                                </div>
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                                <div>
+                                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                    Thời gian làm (phút)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min={5}
+                                    max={90}
+                                    value={editDuration}
+                                    onChange={(e) => setEditDuration(Number(e.target.value) || 20)}
+                                    className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:border-sky-600 focus:outline-none"
+                                  />
+                                </div>
+                                <div className="sm:col-span-2">
+                                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                    Chế độ hiển thị đáp án sau khi nộp
+                                  </label>
+                                  <select
+                                    value={editReviewMode}
+                                    onChange={(e) =>
+                                      setEditReviewMode(e.target.value as ContestAnswerReviewMode)
+                                    }
+                                    className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:border-sky-600 focus:outline-none"
+                                  >
+                                    {ANSWER_REVIEW_MODE_OPTIONS.map((opt) => (
+                                      <option key={opt.id} value={opt.id}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              </div>
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={editRevealAfterDeadline}
+                                    onChange={(e) => setEditRevealAfterDeadline(e.target.checked)}
+                                    className="rounded border-slate-300 text-sky-600"
+                                  />
+                                  <span>Tự động mở đáp án sau khi qua hạn nộp</span>
+                                </label>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingContestId(null)}
+                                    className="px-3 py-1.5 text-xs font-semibold text-slate-600 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 cursor-pointer"
+                                  >
+                                    Hủy
+                                  </button>
+                                  <button
+                                    type="submit"
+                                    disabled={contestActionBusyId === c.id}
+                                    className="px-4 py-1.5 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-lg cursor-pointer disabled:opacity-50"
+                                  >
+                                    Lưu thay đổi
+                                  </button>
+                                </div>
+                              </div>
+                            </form>
+                          )}
 
                           <div className="flex flex-wrap items-center gap-4 text-xs text-slate-500 pt-2 border-t border-slate-100">
                             <span>GV: {c.teacherName}</span>
@@ -2419,16 +2746,32 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                                 <h5 className="text-xs font-bold text-slate-800">
                                   Thống kê bài nộp học sinh ({contestSubs.length} lượt nộp)
                                 </h5>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setZaloModalState({ contest: c, mode: 'remind_missing' })
-                                  }
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg cursor-pointer"
-                                >
-                                  <MessageSquareShare className="w-3.5 h-3.5" />
-                                  <span>Tạo tin nhắn Zalo nhắc HS chưa nộp</span>
-                                </button>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      exportContestScoresToCsv(
+                                        c,
+                                        getAssignedStudentsForContest(c),
+                                        submissions
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-emerald-900 bg-emerald-100 hover:bg-emerald-200 border border-emerald-300 rounded-lg cursor-pointer"
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                    <span>Xuất bảng điểm Excel (.csv)</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setZaloModalState({ contest: c, mode: 'remind_missing' })
+                                    }
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg cursor-pointer"
+                                  >
+                                    <MessageSquareShare className="w-3.5 h-3.5" />
+                                    <span>Tạo tin nhắn Zalo nhắc HS chưa nộp</span>
+                                  </button>
+                                </div>
                               </div>
                               {contestSubs.length === 0 ? (
                                 <p className="text-xs text-slate-500">
@@ -2489,6 +2832,13 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
               </div>
             </div>
           )}
+
+          {/* TAB 4: WORKSHEET SCANNER (TEACHER / ADMIN ONLY) */}
+          {activeTab === 'scanner' && canManage && worksheetScannerContent && (
+            <div className="space-y-4">
+              {worksheetScannerContent}
+            </div>
+          )}
         </div>
       </div>
   );
@@ -2506,11 +2856,22 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
     />
   );
 
+  const parentReportModal = (
+    <ParentQuickReportModal
+      isOpen={Boolean(reportStudent)}
+      onClose={() => setReportStudent(null)}
+      student={reportStudent}
+      teacherName={currentUser?.name || 'Giáo viên'}
+      submissions={submissions}
+    />
+  );
+
   if (embedded) {
     return (
       <>
         {panelBody}
         {zaloModal}
+        {parentReportModal}
       </>
     );
   }
@@ -2521,6 +2882,7 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
         {panelBody}
       </div>
       {zaloModal}
+      {parentReportModal}
     </>
   );
 };

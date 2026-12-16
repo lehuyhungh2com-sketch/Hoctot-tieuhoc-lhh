@@ -32,6 +32,7 @@ import {
   sha256Hex,
 } from '../utils/authHelpers';
 import { getDeadlineBadgeInfo, getSubjectDisplayName } from '../utils/contestHelpers';
+import { OfflineIndicator, PWAInstallButton } from './PWAInstallButton';
 
 interface LoginScreenProps {
   onLoginSuccess: (user: UserAccount) => void;
@@ -332,7 +333,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   };
 
   return (
-    <div className="min-h-screen bg-linear-to-br from-sky-700 via-indigo-800 to-slate-900 flex items-center justify-center p-4">
+    <div className="min-h-screen bg-linear-to-br from-sky-700 via-indigo-800 to-slate-900 flex flex-col items-center justify-center p-4 gap-5">
       <div
         className={`w-full ${
           announcements.length > 0
@@ -346,10 +347,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
           }`}
         >
         {/* Header */}
-        <div className="bg-sky-700 px-7 py-6 text-white text-center space-y-2">
-          <div className="w-14 h-14 rounded-2xl bg-white/20 backdrop-blur-md flex items-center justify-center mx-auto text-3xl shadow-inner">
-            🦉
-          </div>
+        <div className="bg-sky-700 px-7 py-6 text-white text-center space-y-2.5">
+          <img
+            src="/pwa-192x192.png"
+            alt="Biểu tượng ứng dụng Học Tốt 4"
+            className="w-16 h-16 rounded-2xl mx-auto shadow-lg ring-2 ring-white/30 object-cover bg-white"
+          />
           <h1 className="text-2xl font-bold font-display">Học Tốt Lớp 4</h1>
           <p className="text-xs text-sky-100">
             Cổng Đăng Nhập Dành Cho Quản Trị Viên, Giáo Viên &amp; Học Sinh
@@ -474,6 +477,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                   </p>
                 )}
               </div>
+
+              {/* Install App Shortcut Button */}
+              <PWAInstallButton variant="full" showGuideFallback />
             </>
           ) : (
             /* Teacher Self-Registration Form (strictly unlocked only by Admin toggle) */
@@ -663,6 +669,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
           </div>
         )}
       </div>
+
+      {/* Author Copyright Notice */}
+      <footer className="text-center text-xs text-sky-100/90 px-4">
+        © Bản quyền tác giả:{' '}
+        <strong className="font-semibold text-white">
+          Lê Huy Hùng – GV Trường THCS Lê Hữu Lập
+        </strong>
+      </footer>
+
+      <OfflineIndicator />
     </div>
   );
 };

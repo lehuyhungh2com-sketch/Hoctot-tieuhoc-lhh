@@ -2,26 +2,28 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Award,
+  BookMarked,
   BookOpen,
   Calculator,
   Check,
   Edit3,
   Flame,
+  Gift,
   GraduationCap,
   Languages,
   Loader2,
   PenTool,
   Printer,
   RotateCcw,
-  ScanLine,
   Search,
   Shield,
-  ShieldCheck,
   Sparkles,
   Star,
   Timer,
   Trophy,
   UserCheck,
+  Volume2,
+  VolumeX,
   X,
   Zap,
 } from 'lucide-react';
@@ -71,6 +73,21 @@ import {
   StudentAssignmentBanner,
   StudentNotificationBell,
 } from './components/StudentAssignmentReminders';
+import { StarRewardShopModal } from './components/StarRewardShopModal';
+import { MistakeNotebookModal } from './components/MistakeNotebookModal';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import {
+  isSoundEnabled,
+  launchConfettiBurst,
+  playVictoryFanfare,
+  setSoundEnabled,
+} from './utils/celebration';
+import {
+  StudentRewardState,
+  getRewardItemById,
+  loadStudentRewardState,
+  saveStudentRewardState,
+} from './utils/rewardShop';
 import { collection, doc, getDoc, getDocs, limit, query, where } from 'firebase/firestore';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { auth, db, testFirestoreConnection } from './firebase';
@@ -135,7 +152,13 @@ export default function App() {
   const [quizArenaOpen, setQuizArenaOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [leaderboardOpen, setLeaderboardOpen] = useState(false);
+  const [rewardShopOpen, setRewardShopOpen] = useState(false);
+  const [mistakeNotebookOpen, setMistakeNotebookOpen] = useState(false);
   const [activeContestToTake, setActiveContestToTake] = useState<ContestItem | null>(null);
+  const [soundOn, setSoundOn] = useState<boolean>(() => isSoundEnabled());
+  const [rewardState, setRewardState] = useState<StudentRewardState>(() =>
+    loadStudentRewardState('guest')
+  );
 
   // Auth state
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
@@ -218,13 +241,61 @@ export default function App() {
       const best = subByContest.get(c.id);
       if (best) {
         completedContests.push({ contest: c, bestSubmission: best });
-      } else {
+      } else if (!c.isLocked) {
         pendingContests.push(c);
       }
     });
 
     return { pendingContests, completedContests };
   }, [studentContests, studentSubmissions]);
+
+  const allQuestionsById = useMemo(() => {
+    const map = new Map<string, Question>();
+    const pushLessons = (lessons: typeof ALL_MATH_LESSONS) => {
+      for (const lesson of lessons) {
+        for (const q of lesson.questions) {
+          map.set(q.id, q);
+        }
+      }
+    };
+    pushLessons(ALL_MATH_LESSONS);
+    pushLessons(ALL_VIETNAMESE_LESSONS);
+    pushLessons(ALL_ENGLISH_LESSONS);
+    for (const ws of worksheets) {
+      for (const q of ws.questions) {
+        map.set(q.id, q);
+      }
+    }
+    Object.values(extraQuestions).forEach((qs) => {
+      for (const q of qs) {
+        map.set(q.id, q);
+      }
+    });
+    return map;
+  }, [worksheets, extraQuestions]);
+
+  const unresolvedMistakeCount = useMemo(() => {
+    const latestWrong = new Map<string, string>();
+    const latestRight = new Map<string, string>();
+    for (const att of attempts) {
+      if (!att.questionId || att.source === 'mock_exam' || att.source === 'contest') continue;
+      if (!att.isCorrect) {
+        const cur = latestWrong.get(att.questionId);
+        if (!cur || att.timestamp > cur) latestWrong.set(att.questionId, att.timestamp);
+      } else {
+        const cur = latestRight.get(att.questionId);
+        if (!cur || att.timestamp > cur) latestRight.set(att.questionId, att.timestamp);
+      }
+    }
+    let count = 0;
+    latestWrong.forEach((wrongTs, qId) => {
+      const rightTs = latestRight.get(qId);
+      if ((!rightTs || rightTs < wrongTs) && !completedIds.includes(qId)) {
+        count += 1;
+      }
+    });
+    return count;
+  }, [attempts, completedIds]);
 
   // Startup Firestore connectivity test
   useEffect(() => {
@@ -234,6 +305,7 @@ export default function App() {
   // Hydrate authenticated user + student cloud progress from Firestore
   const hydrateUserSession = async (loadedUser: UserAccount) => {
     setCurrentUser(loadedUser);
+    setRewardState(loadStudentRewardState(loadedUser.uid));
     setProfile((p) => ({
       ...p,
       studentName: loadedUser.name,
@@ -429,6 +501,20 @@ export default function App() {
     setGeneratingPractice(true);
     setPracticeBannerMsg(null);
 
+    // For students: use instant local practice generator (0 Gemini API calls — saves quota for the whole class!)
+    if (!isStaff) {
+      const localQuestions = generateLocalCurriculumPractice(currentLesson, targetDifficulty);
+      setExtraQuestions((prev) => ({
+        ...prev,
+        [currentLesson.id]: [...(prev[currentLesson.id] || []), ...localQuestions],
+      }));
+      setPracticeBannerMsg(
+        `Đã bổ sung nhanh ${localQuestions.length} câu hỏi luyện tập mới cho ${currentLesson.title}.`
+      );
+      setGeneratingPractice(false);
+      return;
+    }
+
     try {
       const res = await fetch('/api/ai/generate-week-practice', {
         method: 'POST',
@@ -543,6 +629,13 @@ export default function App() {
         : completedIds;
     if (isCorrect && !completedIds.includes(question.id)) {
       setCompletedIds(nextCompletedIds);
+    }
+
+    const prevLevel = getLevelInfo(profile.stars).level;
+    const nextStars = profile.stars + (isCorrect ? starsEarned : 0);
+    if (getLevelInfo(nextStars).level > prevLevel) {
+      playVictoryFanfare();
+      launchConfettiBurst(75);
     }
 
     setProfile((prev) => ({
@@ -706,7 +799,7 @@ export default function App() {
       title,
       subtitle,
       questions,
-      includeAnswerKey: true,
+      includeAnswerKey: false,
     });
   };
 
@@ -1415,17 +1508,11 @@ export default function App() {
                 onClick={() => setStaffSection('overview')}
                 className="flex items-center gap-2.5 shrink-0 cursor-pointer"
               >
-                <div
-                  className={`w-9 h-9 rounded-xl flex items-center justify-center text-white ${
-                    isAdmin ? 'bg-indigo-700' : 'bg-sky-700'
-                  }`}
-                >
-                  {isAdmin ? (
-                    <Shield className="w-5 h-5" />
-                  ) : (
-                    <GraduationCap className="w-5 h-5" />
-                  )}
-                </div>
+                <img
+                  src="/pwa-192x192.png"
+                  alt="Biểu tượng Học Tốt 4"
+                  className="w-9 h-9 rounded-xl shadow-xs ring-1 ring-slate-200 object-cover shrink-0"
+                />
                 <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap font-display">
                   Học Tốt 4
                 </span>
@@ -1518,8 +1605,9 @@ export default function App() {
                 </button>
               </nav>
 
-              {/* Zone 3: Single Account Trigger */}
+              {/* Zone 3: PWA Install & Account Trigger */}
               <div className="flex items-center gap-2 shrink-0">
+                <PWAInstallButton variant="header" />
                 <button
                   type="button"
                   onClick={() => setAuthModalOpen(true)}
@@ -1574,9 +1662,11 @@ export default function App() {
                 onClick={() => setStudentTab('math')}
                 className="flex items-center gap-2.5 shrink-0 cursor-pointer"
               >
-                <div className="w-9 h-9 rounded-xl bg-sky-600 flex items-center justify-center text-white">
-                  <GraduationCap className="w-5 h-5" />
-                </div>
+                <img
+                  src="/pwa-192x192.png"
+                  alt="Biểu tượng Học Tốt 4"
+                  className="w-9 h-9 rounded-xl shadow-xs ring-1 ring-slate-200 object-cover shrink-0"
+                />
                 <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap font-display">
                   Học Tốt 4
                 </span>
@@ -1670,6 +1760,8 @@ export default function App() {
                   <span className="hidden sm:inline">Đấu trường 60s</span>
                 </button>
 
+                <PWAInstallButton variant="header" />
+
                 <button
                   type="button"
                   onClick={() => setAuthModalOpen(true)}
@@ -1681,44 +1773,32 @@ export default function App() {
                 </button>
               </div>
             </div>
-
-            {/* Mobile Student Tab Strip */}
-            <div className="lg:hidden border-t border-slate-100 px-2 py-2 flex items-center gap-1 overflow-x-auto bg-slate-50">
-              {(
-                [
-                  { id: 'math', label: 'Toán 4' },
-                  { id: 'vietnamese', label: 'T.Việt 4' },
-                  { id: 'english', label: 'T.Anh 4' },
-                  { id: 'contests', label: 'Bài cô giao' },
-                  { id: 'exam', label: 'Thi thử' },
-                  { id: 'scanner', label: 'Quét phiếu' },
-                ] as { id: StudentTab; label: string }[]
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setStudentTab(item.id)}
-                  className={`py-2 px-3 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer ${
-                    studentTab === item.id
-                      ? 'bg-white text-sky-700 shadow-xs'
-                      : 'text-slate-600'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
           </header>
         )}
 
         {/* ==================== STUDENT-ONLY PROGRESS STRIP ==================== */}
-        {isStudent && (
+        {isStudent && (() => {
+          const equippedAvatar = getRewardItemById(rewardState.equippedAvatarId);
+          const equippedFrame = getRewardItemById(rewardState.equippedFrameId);
+          const equippedTitle = getRewardItemById(rewardState.equippedTitleId);
+          const studentInitial = currentUser.name.trim().split(' ').slice(-1)[0]?.[0] || 'H';
+
+          return (
           <section className="bg-white border-b border-slate-200">
             <div className="max-w-[1380px] mx-auto px-4 md:px-6 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
               <div className="flex items-start sm:items-center gap-3.5">
-                <div className="w-12 h-12 rounded-2xl bg-sky-50 border border-sky-200 flex items-center justify-center text-sky-700 font-bold text-lg shrink-0 font-display">
-                  {currentUser.name.trim().split(' ').slice(-1)[0]?.[0] || 'H'}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setRewardShopOpen(true)}
+                  title="Bấm để đổi Linh vật & Khung đại diện bằng Sao vàng"
+                  className={`w-12 h-12 rounded-2xl flex items-center justify-center font-bold shrink-0 font-display cursor-pointer transition-transform hover:scale-105 ${
+                    equippedAvatar?.emoji ? 'text-2xl' : 'text-lg'
+                  } ${equippedAvatar?.bgClass || 'bg-sky-50 text-sky-700'} ${
+                    equippedFrame?.frameClass || 'border-2 border-sky-200'
+                  }`}
+                >
+                  {equippedAvatar?.emoji || studentInitial}
+                </button>
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
                     <span className="font-semibold text-sky-700">Học sinh</span>
@@ -1730,26 +1810,51 @@ export default function App() {
                     )}
                     <span aria-hidden="true">·</span>
                     <span>{currentUser.schoolName}</span>
+                    {equippedTitle?.badgeText && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-semibold text-amber-700">{equippedTitle.badgeText}</span>
+                      </>
+                    )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-3 mt-0.5">
+                  <div className="flex flex-wrap items-center gap-2.5 mt-1">
                     <h1 className="text-lg md:text-xl font-bold text-slate-900">
                       {currentUser.name}
                     </h1>
                     <button
                       type="button"
-                      onClick={() => setParentOpen(true)}
-                      className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                      onClick={() => setRewardShopOpen(true)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg cursor-pointer whitespace-nowrap"
                     >
-                      <ShieldCheck className="w-3.5 h-3.5 text-amber-500" />
-                      <span>Góc Phụ Huynh</span>
+                      <Gift className="w-3.5 h-3.5 text-amber-600" />
+                      <span>Đổi Sao vàng</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() => setStudentTab('scanner')}
-                      className="inline-flex items-center gap-1 text-xs font-semibold text-sky-700 hover:underline cursor-pointer"
+                      onClick={() => setMistakeNotebookOpen(true)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-rose-900 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg cursor-pointer whitespace-nowrap"
                     >
-                      <ScanLine className="w-3.5 h-3.5" />
-                      <span>Quét phiếu bài tập</span>
+                      <BookMarked className="w-3.5 h-3.5 text-rose-600" />
+                      <span>
+                        Ôn lỗi sai{unresolvedMistakeCount > 0 ? ` (${unresolvedMistakeCount})` : ''}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !soundOn;
+                        setSoundOn(next);
+                        setSoundEnabled(next);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer whitespace-nowrap"
+                      title={soundOn ? 'Tắt âm thanh khen thưởng' : 'Bật âm thanh khen thưởng'}
+                    >
+                      {soundOn ? (
+                        <Volume2 className="w-3.5 h-3.5 text-sky-600" />
+                      ) : (
+                        <VolumeX className="w-3.5 h-3.5 text-slate-400" />
+                      )}
+                      <span className="hidden sm:inline">{soundOn ? 'Âm thanh: Bật' : 'Đã tắt tiếng'}</span>
                     </button>
                   </div>
                 </div>
@@ -1799,7 +1904,8 @@ export default function App() {
               </div>
             </div>
           </section>
-        )}
+          );
+        })()}
 
         {/* Sync Warning Banner (only shown if Firestore write fails) */}
         {syncWarning && (
@@ -1848,6 +1954,18 @@ export default function App() {
                   onClose={() => setStaffSection('overview')}
                   currentUser={currentUser}
                   onOpenTestContest={(contest) => setActiveContestToTake(contest)}
+                  onOpenParentSettings={() => setParentOpen(true)}
+                  worksheetScannerContent={
+                    <WorksheetScannerTab
+                      worksheets={worksheets}
+                      completedIds={completedIds}
+                      currentUser={currentUser}
+                      onSaveWorksheet={handleSaveWorksheet}
+                      onDeleteWorksheet={handleDeleteWorksheet}
+                      onRecordAttempt={handleRecordAttempt}
+                      onOpenPrint={openPrintModal}
+                    />
+                  }
                   onPrintContest={(contest) => {
                     openPrintModal(
                       contest.title,
@@ -1939,21 +2057,76 @@ export default function App() {
           )}
         </main>
 
-        {/* Quiet Footer */}
-        <footer className="border-t border-slate-200 bg-white mt-10">
-          <div className="max-w-[1380px] mx-auto px-4 md:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
-            <span>
-              Học Tốt 4 · Toán, Tiếng Việt (Kết nối tri thức) &amp; Tiếng Anh (Global Success)
-            </span>
-            <span>
-              {isAdmin
-                ? 'Phân quyền: Quản trị viên hệ thống'
-                : currentUser.role === 'teacher'
-                  ? 'Phân quyền: Giáo viên'
-                  : `Phân quyền: Học sinh${currentUser.className ? ` · ${currentUser.className}` : ''}`}
-            </span>
+        {/* Quiet Footer with Author Copyright & PWA Shortcut Action */}
+        <footer className={`border-t border-slate-200 bg-white mt-10 ${isStudent ? 'pb-16 lg:pb-0' : ''}`}>
+          <div className="max-w-[1380px] mx-auto px-4 md:px-6 py-4 space-y-2 text-xs text-slate-500">
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-2 text-center sm:text-left">
+              <span>
+                Học Tốt 4 · Toán, Tiếng Việt (Kết nối tri thức) &amp; Tiếng Anh (Global Success)
+              </span>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                <PWAInstallButton variant="footer" showGuideFallback />
+                <span className="hidden sm:inline text-slate-300" aria-hidden="true">|</span>
+                <span>
+                  {isAdmin
+                    ? 'Phân quyền: Quản trị viên hệ thống'
+                    : currentUser.role === 'teacher'
+                      ? 'Phân quyền: Giáo viên'
+                      : `Phân quyền: Học sinh${currentUser.className ? ` · ${currentUser.className}` : ''}`}
+                </span>
+              </div>
+            </div>
+            <div className="pt-2 border-t border-slate-100 text-center text-[11px] text-slate-500">
+              © Bản quyền tác giả:{' '}
+              <strong className="font-semibold text-slate-700">
+                Lê Huy Hùng – GV Trường THCS Lê Hữu Lập
+              </strong>
+            </div>
           </div>
         </footer>
+
+        {/* Mobile / Tablet Thumb-Friendly Bottom Navigation Bar (Students only) */}
+        {isStudent && (
+          <nav
+            aria-label="Điều hướng di động"
+            className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-xs border-t border-slate-200 grid grid-cols-5 h-[60px] shadow-sm"
+          >
+            {(
+              [
+                { id: 'math', label: 'Toán 4', icon: Calculator },
+                { id: 'vietnamese', label: 'T.Việt', icon: PenTool },
+                { id: 'english', label: 'T.Anh', icon: Languages },
+                { id: 'contests', label: 'Bài giao', icon: Award },
+                { id: 'exam', label: 'Thi thử', icon: Timer },
+              ] as { id: StudentTab; label: string; icon: React.ComponentType<{ className?: string }> }[]
+            ).map((item) => {
+              const IconComp = item.icon;
+              const active = studentTab === item.id;
+              const pendingCount =
+                item.id === 'contests' ? studentReminderSummary.pendingContests.length : 0;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setStudentTab(item.id)}
+                  className={`relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer transition-colors ${
+                    active ? 'text-sky-700' : 'text-slate-500 hover:text-slate-900'
+                  }`}
+                >
+                  <div className="relative">
+                    <IconComp className={`w-5 h-5 ${active ? 'text-sky-600' : 'text-slate-500'}`} />
+                    {pendingCount > 0 && (
+                      <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center font-mono tabular-nums">
+                        {pendingCount}
+                      </span>
+                    )}
+                  </div>
+                  <span className="whitespace-nowrap">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        )}
       </div>
 
       {/* Quick Inline Profile Edit Modal (used by Parent Corner) */}
@@ -2035,10 +2208,11 @@ export default function App() {
         onOpenPrint={openPrintModal}
       />
 
-      {/* Printable A4 Overlay */}
+      {/* Printable A4 Overlay (Default: no answer key; Student device requires Parent Verification) */}
       <PrintableWorksheetOverlay
         profile={profile}
         job={printJob}
+        isStaff={isStaff}
         onToggleAnswerKey={() =>
           setPrintJob((prev) =>
             prev ? { ...prev, includeAnswerKey: !prev.includeAnswerKey } : null
@@ -2046,6 +2220,33 @@ export default function App() {
         }
         onClose={() => setPrintJob(null)}
       />
+
+      {/* Star Reward Shop Modal (Students) */}
+      {isStudent && (
+        <StarRewardShopModal
+          isOpen={rewardShopOpen}
+          onClose={() => setRewardShopOpen(false)}
+          studentName={currentUser.name}
+          totalStars={profile.stars}
+          rewardState={rewardState}
+          onUpdateRewardState={(next) => {
+            setRewardState(next);
+            saveStudentRewardState(currentUser.uid, next);
+          }}
+        />
+      )}
+
+      {/* Mistake Notebook Modal (Students) */}
+      {isStudent && (
+        <MistakeNotebookModal
+          isOpen={mistakeNotebookOpen}
+          onClose={() => setMistakeNotebookOpen(false)}
+          attempts={attempts}
+          allQuestionsById={allQuestionsById}
+          completedIds={completedIds}
+          onRecordAttempt={handleRecordAttempt}
+        />
+      )}
 
       {/* Device Transfer Modal */}
       <DeviceTransferModal
@@ -2115,6 +2316,7 @@ export default function App() {
           );
         }}
       />
+      <OfflineIndicator />
     </div>
   );
 }

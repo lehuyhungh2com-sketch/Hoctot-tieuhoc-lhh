@@ -69,6 +69,43 @@ Quy tắc xưng hô BẮT BUỘC:
 - Luôn xưng là "Thầy/Cô AI" và gọi học sinh là "con".
 - Ngôn ngữ trong sáng, ấm áp, khích lệ trẻ em, ngắn gọn, dễ hiểu, không dùng thuật ngữ phức tạp.`;
 
+// Bounded in-memory cache (24h TTL) to prevent duplicate Gemini API calls when multiple students ask about the same question
+const AI_CACHE_MAX_ENTRIES = 400;
+const AI_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const hintResponseCache = new Map<string, CacheEntry<string>>();
+const checkResponseCache = new Map<string, CacheEntry<{ isCorrect: boolean; feedback: string }>>();
+
+function getCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string): T | null {
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    cache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T): void {
+  if (cache.size >= AI_CACHE_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, { value, expiresAt: Date.now() + AI_CACHE_TTL_MS });
+}
+
+function normalizeCacheKeyPart(val: unknown): string {
+  return String(val ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
@@ -85,8 +122,16 @@ async function startServer() {
         return res.status(400).json({ error: 'Thiếu nội dung câu hỏi.' });
       }
 
-      const ai = getAiClient();
       const normSubject = normalizeSubject(subject);
+      const hintCacheKey = `${normSubject}|${normalizeCacheKeyPart(prompt)}|${
+        Array.isArray(options) ? options.map(normalizeCacheKeyPart).join('|') : ''
+      }`;
+      const cachedHint = getCachedValue(hintResponseCache, hintCacheKey);
+      if (cachedHint) {
+        return res.json({ hint: cachedHint, cached: true });
+      }
+
+      const ai = getAiClient();
       const userContent = [
         `Môn học: ${getSubjectFullLabel(normSubject)}`,
         topic ? `Chủ đề: ${topic}` : '',
@@ -109,8 +154,13 @@ async function startServer() {
         },
       });
 
+      const finalHint = (
+        response.text ?? 'Con hãy đọc kỹ lại đề bài và chú ý các từ khóa quan trọng nhé!'
+      ).trim();
+      setCachedValue(hintResponseCache, hintCacheKey, finalHint);
+
       return res.json({
-        hint: (response.text ?? 'Con hãy đọc kỹ lại đề bài và chú ý các từ khóa quan trọng nhé!').trim(),
+        hint: finalHint,
       });
     } catch (error) {
       return handleAiError(res, error, 'Không thể lấy gợi ý từ Thầy/Cô AI lúc này. Con thử lại sau nhé!');
@@ -125,8 +175,16 @@ async function startServer() {
         return res.status(400).json({ error: 'Dữ liệu kiểm tra bài làm không hợp lệ.' });
       }
 
-      const ai = getAiClient();
       const normSubject = normalizeSubject(subject);
+      const checkCacheKey = `${normSubject}|${normalizeCacheKeyPart(prompt)}|${normalizeCacheKeyPart(
+        expectedAnswer
+      )}|${normalizeCacheKeyPart(studentAnswer)}`;
+      const cachedCheck = getCachedValue(checkResponseCache, checkCacheKey);
+      if (cachedCheck) {
+        return res.json({ ...cachedCheck, cached: true });
+      }
+
+      const ai = getAiClient();
       const userContent = [
         `Môn học: ${getSubjectShortLabel(normSubject)}`,
         topic ? `Chủ đề: ${topic}` : '',
@@ -170,10 +228,16 @@ async function startServer() {
       });
 
       const parsed = JSON.parse((response.text ?? '{}').trim());
-      return res.json({
+      const resultPayload = {
         isCorrect: Boolean(parsed.isCorrect),
-        feedback: typeof parsed.feedback === 'string' ? parsed.feedback : 'Con hãy kiểm tra lại bài làm của mình nhé!',
-      });
+        feedback:
+          typeof parsed.feedback === 'string'
+            ? parsed.feedback
+            : 'Con hãy kiểm tra lại bài làm của mình nhé!',
+      };
+      setCachedValue(checkResponseCache, checkCacheKey, resultPayload);
+
+      return res.json(resultPayload);
     } catch (error) {
       return handleAiError(res, error, 'Thầy/Cô AI chưa chấm được câu này. Con thử bấm nộp lại nhé!');
     }

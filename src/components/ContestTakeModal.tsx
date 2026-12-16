@@ -27,6 +27,7 @@ import {
   getExamTypeShortLabel,
   isContestDeadlinePassed,
 } from '../utils/contestHelpers';
+import { launchConfettiBurst, playVictoryFanfare } from '../utils/celebration';
 
 interface ContestTakeModalProps {
   contest: ContestItem | null;
@@ -151,6 +152,11 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
     });
     setSubmitted(true);
 
+    if (ratio >= 0.8) {
+      playVictoryFanfare();
+      launchConfettiBurst(ratio === 1 ? 80 : 50);
+    }
+
     if (currentUser?.uid && currentUser.role === 'student') {
       const contestPoints = Math.round(correctCount * 12) + 15 + starsEarned * 2;
       const payload: Omit<ContestSubmissionRecord, 'id'> = {
@@ -269,7 +275,26 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
         </div>
 
         {/* Body */}
-        {!submitted ? (
+        {contest.isLocked && currentUser?.role === 'student' ? (
+          <div className="p-8 text-center space-y-4">
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-600">
+              <Lock className="w-7 h-7" />
+            </div>
+            <div className="space-y-1">
+              <h3 className="text-lg font-bold text-slate-900">Kỳ thi này đang được giáo viên tạm khóa</h3>
+              <p className="text-sm text-slate-600 max-w-md mx-auto">
+                Thầy/cô đã đóng cổng nộp bài cho đề <strong>{contest.title}</strong>. Con hãy quay lại hoặc liên hệ giáo viên nếu cần mở lại nhé!
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-5 py-2.5 text-sm font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-xl cursor-pointer"
+            >
+              Quay lại
+            </button>
+          </div>
+        ) : !submitted ? (
           <>
             {/* Question Progress Dots */}
             <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">

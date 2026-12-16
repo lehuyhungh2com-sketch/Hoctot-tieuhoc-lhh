@@ -3,6 +3,14 @@ import { CheckCircle2, Eye, HelpCircle, Lightbulb, Lock, RefreshCw, RotateCcw, V
 import { Question, Subject } from '../types';
 import { MathVisual } from './MathVisual';
 import { speakEnglish } from '../utils/speech';
+import {
+  canUseStudentAi,
+  getCachedAiHint,
+  getStudentAiUsageToday,
+  recordStudentAiCall,
+  setCachedAiHint,
+} from '../utils/aiQuota';
+import { playCorrectChime, playSoftErrorTone } from '../utils/celebration';
 
 interface QuestionCardProps {
   question: Question;
@@ -21,9 +29,17 @@ interface QuestionCardProps {
 function normalizeAnswer(val: string, subject: Subject): string {
   const trimmed = val.trim().replace(/\s+/g, ' ');
   if (subject === 'math') {
-    return trimmed.replace(/\s+/g, '').replace(/,/g, '.').toLowerCase();
+    const compact = trimmed.replace(/\s+/g, '').replace(/,/g, '.').toLowerCase();
+    // Ignore thousands separator dots in pure Vietnamese integers (e.g. "100.000" === "100000")
+    if (/^\d{1,3}(\.\d{3})+$/.test(compact)) {
+      return compact.replace(/\./g, '');
+    }
+    return compact;
   }
-  return trimmed.replace(/\s+([?.!,])/g, '$1').replace(/[.]+$/, '').toLowerCase();
+  return trimmed
+    .replace(/\s+([?.!,;:])/g, '$1')
+    .replace(/[.!?]+$/g, '')
+    .toLowerCase();
 }
 
 export const QuestionCard: React.FC<QuestionCardProps> = ({
@@ -50,6 +66,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
   const [essayText, setEssayText] = useState<string>('');
 
   const [usedHint, setUsedHint] = useState(false);
+  const [showBuiltInHint, setShowBuiltInHint] = useState(false);
   const [aiHint, setAiHint] = useState<string | null>(null);
   const [loadingHint, setLoadingHint] = useState(false);
 
@@ -139,10 +156,38 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
     setResultState({ status: 'idle', message: '' });
   };
 
-  const handleRequestHint = async () => {
+  const handleRequestHint = async (forceAi = false) => {
     if (loadingHint) return;
     setUsedHint(true);
     setApiError(null);
+
+    // 1. Prioritize built-in curriculum hint (0 Gemini API calls!)
+    if (!forceAi && question.hint && question.hint.trim() && !showBuiltInHint) {
+      setShowBuiltInHint(true);
+      return;
+    }
+
+    // 2. Check browser hint cache before calling Gemini API
+    const cacheKey = `${question.subject}::${question.id}::${question.prompt.trim().slice(0, 120)}`;
+    const cached = getCachedAiHint(cacheKey);
+    if (cached) {
+      setAiHint(cached);
+      return;
+    }
+
+    // 3. Respect daily student AI quota to avoid exhausting API limits
+    if (!canUseStudentAi(false)) {
+      if (question.hint && question.hint.trim()) {
+        setShowBuiltInHint(true);
+      } else {
+        const quota = getStudentAiUsageToday();
+        setApiError(
+          `Hôm nay con đã dùng hết ${quota.limit} lượt hỏi AI chuyên sâu. Con hãy đọc kỹ lại đề bài và tự thử sức nhé!`
+        );
+      }
+      return;
+    }
+
     setLoadingHint(true);
     try {
       const res = await fetch('/api/ai/hint', {
@@ -160,9 +205,19 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
       if (!res.ok) {
         throw new Error(data.error || 'Không thể tải gợi ý từ Thầy/Cô AI.');
       }
-      setAiHint(data.hint);
+      if (typeof data.hint === 'string' && data.hint.trim()) {
+        setAiHint(data.hint);
+        setCachedAiHint(cacheKey, data.hint);
+        if (!data.cached) {
+          recordStudentAiCall(false);
+        }
+      }
     } catch (err) {
-      setApiError(err instanceof Error ? err.message : 'Lỗi kết nối Thầy/Cô AI.');
+      if (question.hint && question.hint.trim()) {
+        setShowBuiltInHint(true);
+      } else {
+        setApiError(err instanceof Error ? err.message : 'Lỗi kết nối Thầy/Cô AI.');
+      }
     } finally {
       setLoadingHint(false);
     }
@@ -200,6 +255,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
         stars > 0
           ? `Hoan hô con! Con làm hoàn toàn chính xác và nhận được +${stars} Sao vàng. 🌟`
           : 'Tuyệt vời! Con đã trả lời chính xác câu hỏi này.';
+      playCorrectChime();
       setResultState({
         status: 'correct',
         message: `${congrats} ${question.explanation}`,
@@ -216,6 +272,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
     }
 
     const recordWrongAndBuildFeedback = (aiFeedback?: string) => {
+      playSoftErrorTone();
       const nextWrong = wrongAttempts + 1;
       setWrongAttempts(nextWrong);
       if (nextWrong >= 2) {
@@ -242,7 +299,17 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
       });
     };
 
-    // Not an exact match: send to Gemini AI Tutor for semantic check with 8s timeout and anti-leak fallback
+    // Zero-API local grading for all structured/objective question types (saves ~85-90% Gemini API quota!)
+    const needsSemanticAiCheck =
+      question.type === 'essay_writing' ||
+      (question.type === 'essay_problem' && problemSolution.trim().length > 8);
+
+    if (!needsSemanticAiCheck || !canUseStudentAi(false)) {
+      recordWrongAndBuildFeedback();
+      return;
+    }
+
+    // Open-ended essay answer: send to Gemini AI Tutor for semantic check with 8s timeout and anti-leak fallback
     setChecking(true);
     try {
       const controller = new AbortController();
@@ -268,6 +335,9 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
       if (!res.ok) {
         throw new Error(data.error || 'Thầy/Cô AI chưa chấm được bài.');
       }
+      if (!data.cached) {
+        recordStudentAiCall(false);
+      }
 
       if (data.isCorrect) {
         if (revealedSolution) {
@@ -279,6 +349,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
           });
         } else {
           const stars = isCompleted ? 0 : usedHint || wrongAttempts > 0 ? 5 : 10;
+          playCorrectChime();
           setResultState({
             status: 'correct',
             message: `${data.feedback}${stars > 0 ? ` (+${stars} Sao vàng 🌟)` : ''}`,
@@ -337,8 +408,17 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
 
   const handleGenerateSimilar = async () => {
     if (loadingSimilar) return;
-    setLoadingSimilar(true);
     setApiError(null);
+
+    if (!canUseStudentAi(false)) {
+      const quota = getStudentAiUsageToday();
+      setApiError(
+        `Hôm nay con đã dùng hết ${quota.limit} lượt tạo bài AI mới. Con hãy tiếp tục luyện các bài trong SGK hoặc quay lại vào ngày mai nhé!`
+      );
+      return;
+    }
+
+    setLoadingSimilar(true);
     try {
       const res = await fetch('/api/ai/similar-question', {
         method: 'POST',
@@ -356,6 +436,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
         throw new Error(data.error || 'Không thể tạo bài tương tự.');
       }
       if (data.question) {
+        recordStudentAiCall(false);
         setSimilarQuestions((prev) => [data.question, ...prev]);
       }
     } catch (err) {
@@ -936,11 +1017,11 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
         )}
       </div>
 
-      {/* 3 AI Tutor Action Buttons */}
+      {/* 3 Practice Action Buttons */}
       <div className="flex flex-wrap items-center gap-2.5">
         <button
           type="button"
-          onClick={handleRequestHint}
+          onClick={() => handleRequestHint(false)}
           disabled={loadingHint}
           className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-amber-900 bg-amber-50 border border-amber-200 rounded-xl hover:bg-amber-100 transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
         >
@@ -955,7 +1036,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
           className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-sky-600 rounded-xl hover:bg-sky-700 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
         >
           {checking ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
-          <span>✅ Nộp bài & Chữa lỗi</span>
+          <span>✅ Nộp bài &amp; Kiểm tra</span>
         </button>
 
         <button
@@ -977,16 +1058,32 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
         </div>
       )}
 
-      {/* Progressive Step-by-Step Hint Box (unlocked manually or automatically after 2nd wrong try — never leaks answer) */}
-      {(aiHint || (wrongAttempts >= 2 && resultState.status !== 'correct' && question.hint)) && (
-        <div className="mt-4 p-4 bg-amber-50/80 border border-amber-200 rounded-xl space-y-1.5">
-          <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
-            <Lightbulb className="w-4 h-4 text-amber-600" />
-            <span>
-              {aiHint
-                ? 'Thầy/Cô AI gợi ý từng bước cho con (không lộ đáp án · tự làm đúng nhận +5 Sao):'
-                : 'Gợi ý từng bước (tự động mở sau lần thử 2 — con tự tính lại nhé):'}
-            </span>
+      {/* Progressive Step-by-Step Hint Box (built-in hint first — 0 API calls; optional AI deeper hint) */}
+      {(aiHint ||
+        (showBuiltInHint && question.hint) ||
+        (wrongAttempts >= 2 && resultState.status !== 'correct' && question.hint)) && (
+        <div className="mt-4 p-4 bg-amber-50/80 border border-amber-200 rounded-xl space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-amber-900">
+            <div className="flex items-center gap-2">
+              <Lightbulb className="w-4 h-4 text-amber-600" />
+              <span>
+                {aiHint
+                  ? 'Thầy/Cô AI gợi ý chi tiết cho con (không lộ đáp án · tự làm đúng nhận +5 Sao):'
+                  : wrongAttempts >= 2 && !showBuiltInHint
+                    ? 'Gợi ý từng bước (tự động mở sau lần thử 2 — con tự tính lại nhé):'
+                    : 'Gợi ý từng bước chuẩn bài học (không lộ đáp án · tự làm đúng nhận +5 Sao):'}
+              </span>
+            </div>
+            {!aiHint && (
+              <button
+                type="button"
+                onClick={() => handleRequestHint(true)}
+                disabled={loadingHint}
+                className="text-[11px] font-bold text-amber-800 hover:text-amber-950 underline cursor-pointer disabled:opacity-50"
+              >
+                {loadingHint ? 'Đang hỏi AI...' : 'Cần giải thích thêm? Hỏi Thầy/Cô AI'}
+              </button>
+            )}
           </div>
           <p className="text-sm md:text-base text-amber-950 leading-relaxed whitespace-pre-line">
             {aiHint || question.hint}

@@ -4,6 +4,7 @@ import { UserAccount } from '../types';
 import { auth } from '../firebase';
 import { updatePassword } from 'firebase/auth';
 import { formatDateVN, formatFirebaseAuthError, getDisplayLoginId, getRoleLabel } from '../utils/authHelpers';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -196,6 +197,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </button>
           )}
 
+          <PWAInstallButton variant="full" showGuideFallback />
+
           <button
             type="button"
             onClick={() => {
@@ -207,6 +210,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <LogOut className="w-4 h-4" />
             <span>Đăng xuất khỏi hệ thống</span>
           </button>
+
+          <p className="text-center text-[11px] text-slate-400 pt-1">
+            © Bản quyền tác giả: Lê Huy Hùng – GV Trường THCS Lê Hữu Lập
+          </p>
         </div>
       </div>
     </div>

@@ -273,6 +273,8 @@ export interface ContestItem {
   answerReviewMode?: ContestAnswerReviewMode;
   /** Optional: automatically unlock full answers once endDate has passed */
   revealAnswersAfterDeadline?: boolean;
+  /** Optional: teacher can temporarily close/lock exam submissions */
+  isLocked?: boolean;
   teacherId: string;
   teacherName: string;
   assignTargetType?: ContestAssignTarget;
