@@ -21,12 +21,14 @@ interface AdminPanelModalProps {
   isOpen: boolean;
   onClose: () => void;
   currentUser: UserAccount | null;
+  embedded?: boolean;
 }
 
 export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   isOpen,
   onClose,
   currentUser,
+  embedded = false,
 }) => {
   const [activeTab, setActiveTab] = useState<'teachers' | 'settings' | 'students'>('teachers');
   const [users, setUsers] = useState<UserAccount[]>([]);
@@ -52,10 +54,12 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
 
   const isAdmin = currentUser?.role === 'admin';
 
+  const visible = embedded || isOpen;
+
   useEffect(() => {
-    if (!isOpen || !isAdmin) return;
+    if (!visible || !isAdmin) return;
     loadAdminData();
-  }, [isOpen, isAdmin]);
+  }, [visible, isAdmin]);
 
   const loadAdminData = async () => {
     setLoading(true);
@@ -240,24 +244,43 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     }
   };
 
-  if (!isOpen || !isAdmin) return null;
+  if (!visible || !isAdmin) return null;
 
   const teachers = users.filter((u) => u.role === 'teacher');
   const students = users.filter((u) => u.role === 'student');
   const pendingCount = teachers.filter((t) => t.pendingApproval).length;
 
-  return (
-    <div className="no-print fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white border border-slate-200 rounded-3xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+  const panelBody = (
+      <div
+        className={
+          embedded
+            ? 'bg-white border border-slate-200 rounded-2xl w-full flex flex-col overflow-hidden'
+            : 'bg-white border border-slate-200 rounded-3xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl'
+        }
+      >
         {/* Header */}
-        <div className="bg-indigo-700 px-6 py-5 text-white flex items-center justify-between">
+        <div
+          className={
+            embedded
+              ? 'px-6 py-5 border-b border-slate-200 bg-white flex items-center justify-between'
+              : 'bg-indigo-700 px-6 py-5 text-white flex items-center justify-between'
+          }
+        >
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-white/20 flex items-center justify-center">
-              <Shield className="w-6 h-6 text-amber-300" />
+            <div
+              className={
+                embedded
+                  ? 'w-10 h-10 rounded-xl bg-indigo-50 border border-indigo-200 flex items-center justify-center'
+                  : 'w-10 h-10 rounded-2xl bg-white/20 flex items-center justify-center'
+              }
+            >
+              <Shield className={embedded ? 'w-5 h-5 text-indigo-700' : 'w-6 h-6 text-amber-300'} />
             </div>
             <div>
-              <h2 className="text-lg font-bold">Bảng Quản Trị Hệ Thống (Admin)</h2>
-              <p className="text-xs text-indigo-100">
+              <h2 className={embedded ? 'text-lg font-bold text-slate-900' : 'text-lg font-bold'}>
+                Bảng Quản Trị Hệ Thống (Admin)
+              </h2>
+              <p className={embedded ? 'text-xs text-slate-500' : 'text-xs text-indigo-100'}>
                 Quản trị viên: {currentUser?.email} · Toàn quyền cấp tài khoản &amp; kiểm soát đăng ký
               </p>
             </div>
@@ -266,18 +289,25 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
             <button
               type="button"
               onClick={loadAdminData}
-              className="p-2 text-white/80 hover:text-white rounded-lg hover:bg-white/10 cursor-pointer"
+              className={
+                embedded
+                  ? 'inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer'
+                  : 'p-2 text-white/80 hover:text-white rounded-lg hover:bg-white/10 cursor-pointer'
+              }
               title="Làm mới dữ liệu"
             >
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+              {embedded && <span>Làm mới</span>}
             </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="p-2 text-white/80 hover:text-white rounded-lg hover:bg-white/10 cursor-pointer"
-            >
-              <X className="w-5 h-5" />
-            </button>
+            {!embedded && (
+              <button
+                type="button"
+                onClick={onClose}
+                className="p-2 text-white/80 hover:text-white rounded-lg hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -670,6 +700,15 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           )}
         </div>
       </div>
+  );
+
+  if (embedded) {
+    return panelBody;
+  }
+
+  return (
+    <div className="no-print fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+      {panelBody}
     </div>
   );
 };

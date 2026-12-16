@@ -129,8 +129,18 @@ export interface ScannedWorksheet {
   questions: Question[];
 }
 
+export type ActivitySource = 'practice' | 'mock_exam' | 'arena_60s' | 'contest';
+
 export interface AttemptRecord {
   id: string;
+  userId?: string;
+  studentName?: string;
+  classId?: string;
+  className?: string;
+  schoolName?: string;
+  lessonId?: string;
+  lessonTitle?: string;
+  source?: ActivitySource;
   questionId: string;
   subject: Subject;
   topic: string;
@@ -139,14 +149,38 @@ export interface AttemptRecord {
   expectedAnswer: string;
   isCorrect: boolean;
   starsEarned: number;
+  pointsEarned?: number;
+  score?: number;
+  total?: number;
   usedHint: boolean;
   timestamp: string;
+}
+
+export interface LessonProgressRecord {
+  id: string;
+  userId: string;
+  studentName: string;
+  classId: string;
+  className: string;
+  schoolName: string;
+  subject: Subject;
+  lessonId: string;
+  lessonTitle: string;
+  totalQuestions: number;
+  completedQuestionIds: string[];
+  correctCount: number;
+  attemptCount: number;
+  accuracy: number;
+  starsEarned: number;
+  pointsEarned: number;
+  updatedAt: string;
 }
 
 export interface StudentProfile {
   studentName: string;
   schoolName: string;
   stars: number;
+  competitionPoints?: number;
   streakDays: number;
   lastActiveDate: string;
 }
@@ -178,7 +212,16 @@ export interface UserAccount {
   disabled?: boolean;
   pendingApproval?: boolean;
   stars: number;
+  /** Persistent competition points synced in Firestore */
+  competitionPoints?: number;
+  totalAttempts?: number;
+  correctAttempts?: number;
+  contestsCount?: number;
+  mockExamsCount?: number;
+  arenaGamesCount?: number;
+  completedQuestionIds?: string[];
   streakDays: number;
+  lastActiveDate?: string;
   createdAt?: string;
 }
 

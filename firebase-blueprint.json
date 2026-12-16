@@ -16,7 +16,15 @@
         "disabled": { "type": "boolean" },
         "pendingApproval": { "type": "boolean" },
         "stars": { "type": "number" },
+        "competitionPoints": { "type": "number" },
+        "totalAttempts": { "type": "number" },
+        "correctAttempts": { "type": "number" },
+        "contestsCount": { "type": "number" },
+        "mockExamsCount": { "type": "number" },
+        "arenaGamesCount": { "type": "number" },
+        "completedQuestionIds": { "type": "array" },
         "streakDays": { "type": "number" },
+        "lastActiveDate": { "type": "string" },
         "createdAt": { "type": "string" }
       }
     },
@@ -45,18 +53,44 @@
       }
     },
     "Attempt": {
-      "description": "Student lesson attempt and practice result",
+      "description": "Student lesson attempt, mock exam, or 60s arena result",
       "properties": {
         "id": { "type": "string", "maxLength": 64 },
         "userId": { "type": "string", "maxLength": 128 },
         "studentName": { "type": "string", "maxLength": 100 },
+        "classId": { "type": "string", "maxLength": 64 },
+        "className": { "type": "string", "maxLength": 100 },
         "subject": { "type": "string", "enum": ["math", "vietnamese", "english"] },
+        "lessonId": { "type": "string", "maxLength": 64 },
+        "lessonTitle": { "type": "string", "maxLength": 180 },
         "topic": { "type": "string", "maxLength": 150 },
-        "weekId": { "type": "string", "maxLength": 64 },
+        "source": { "type": "string", "enum": ["practice", "mock_exam", "arena_60s", "contest"] },
         "score": { "type": "number" },
         "total": { "type": "number" },
+        "starsEarned": { "type": "number" },
+        "pointsEarned": { "type": "number" },
         "isCorrect": { "type": "boolean" },
-        "createdAt": { "type": "string" }
+        "timestamp": { "type": "string" }
+      }
+    },
+    "LessonProgress": {
+      "description": "Per-student summary for each curriculum lesson enabling direct side-by-side comparison",
+      "properties": {
+        "id": { "type": "string", "maxLength": 160 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 100 },
+        "classId": { "type": "string", "maxLength": 64 },
+        "className": { "type": "string", "maxLength": 100 },
+        "subject": { "type": "string", "enum": ["math", "vietnamese", "english"] },
+        "lessonId": { "type": "string", "maxLength": 64 },
+        "lessonTitle": { "type": "string", "maxLength": 180 },
+        "totalQuestions": { "type": "number" },
+        "completedQuestionIds": { "type": "array" },
+        "correctCount": { "type": "number" },
+        "attemptCount": { "type": "number" },
+        "starsEarned": { "type": "number" },
+        "pointsEarned": { "type": "number" },
+        "updatedAt": { "type": "string" }
       }
     },
     "Contest": {
@@ -120,6 +154,11 @@
       },
       "attempts/{attemptId}": {
         "entity": "Attempt",
+        "read": "isSignedIn()",
+        "write": "isSignedIn() && request.resource.data.userId == request.auth.uid"
+      },
+      "lesson_progress/{progressId}": {
+        "entity": "LessonProgress",
         "read": "isSignedIn()",
         "write": "isSignedIn() && request.resource.data.userId == request.auth.uid"
       },

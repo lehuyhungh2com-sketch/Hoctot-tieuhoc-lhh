@@ -10,6 +10,12 @@ interface QuizArenaModalProps {
   allEnglishLessons: WeekLesson[];
   profile: StudentProfile;
   onAddStars: (stars: number) => void;
+  onCompleteSession?: (summary: {
+    subject: Subject;
+    correctCount: number;
+    totalAnswered: number;
+    starsEarned: number;
+  }) => void;
 }
 
 export const QuizArenaModal: React.FC<QuizArenaModalProps> = ({
@@ -20,6 +26,7 @@ export const QuizArenaModal: React.FC<QuizArenaModalProps> = ({
   allEnglishLessons,
   profile,
   onAddStars,
+  onCompleteSession,
 }) => {
   const [selectedSubject, setSelectedSubject] = useState<Subject>('math');
   const [gameState, setGameState] = useState<'lobby' | 'playing' | 'ended'>('lobby');
@@ -32,6 +39,8 @@ export const QuizArenaModal: React.FC<QuizArenaModalProps> = ({
   const [starsEarned, setStarsEarned] = useState(0);
 
   const timerRef = useRef<NodeJS.Timeout | null>(null);
+  const scoreRef = useRef(0);
+  const answeredRef = useRef(0);
 
   // Pool of questions for the selected subject
   const questionPool = useMemo(() => {
@@ -60,6 +69,8 @@ export const QuizArenaModal: React.FC<QuizArenaModalProps> = ({
 
   const handleStartGame = () => {
     setGameState('playing');
+    scoreRef.current = 0;
+    answeredRef.current = 0;
     setScore(0);
     setStreak(0);
     setTimeLeft(60);
@@ -93,22 +104,32 @@ export const QuizArenaModal: React.FC<QuizArenaModalProps> = ({
 
   const handleEndGame = () => {
     setGameState('ended');
-    const earned = Math.min(Math.max(Math.floor(score * 1.5), 2), 20);
+    const finalScore = scoreRef.current;
+    const totalAnswered = Math.max(finalScore, answeredRef.current);
+    const earned = Math.min(Math.max(Math.floor(finalScore * 1.5), 2), 20);
     setStarsEarned(earned);
-    if (earned > 0) {
-      setTimeout(() => {
+    setTimeout(() => {
+      if (earned > 0) {
         onAddStars(earned);
-      }, 0);
-    }
+      }
+      onCompleteSession?.({
+        subject: selectedSubject,
+        correctCount: finalScore,
+        totalAnswered: Math.max(1, totalAnswered),
+        starsEarned: earned,
+      });
+    }, 0);
   };
 
   const handleAnswerClick = (opt: string) => {
     if (!currentQ || selectedOption !== null) return;
     setSelectedOption(opt);
+    answeredRef.current += 1;
     const correct = opt.trim().toLowerCase() === currentQ.answer.trim().toLowerCase();
     setIsAnswerCorrect(correct);
 
     if (correct) {
+      scoreRef.current += 1;
       setScore((s) => s + 1);
       setStreak((st) => st + 1);
     } else {

@@ -36,6 +36,15 @@ interface MockExamTabProps {
   allEnglishLessons: WeekLesson[];
   profile: StudentProfile;
   onAddStars: (stars: number) => void;
+  onCompleteMockExam?: (summary: {
+    subject: Subject;
+    milestoneId: string;
+    title: string;
+    correctCount: number;
+    total: number;
+    score10: number;
+    starsEarned: number;
+  }) => void;
   onOpenPrintJob: (title: string, subtitle: string, questions: Question[]) => void;
 }
 
@@ -45,6 +54,7 @@ export const MockExamTab: React.FC<MockExamTabProps> = ({
   allEnglishLessons,
   profile,
   onAddStars,
+  onCompleteMockExam,
   onOpenPrintJob,
 }) => {
   // Navigation & Config
@@ -392,9 +402,18 @@ export const MockExamTab: React.FC<MockExamTabProps> = ({
           correctCount++;
         }
       });
-      const score10 = (correctCount / total) * 10;
+      const score10 = Number(((correctCount / Math.max(1, total)) * 10).toFixed(1));
       const stars = score10 >= 9 ? 10 : score10 >= 8 ? 7 : score10 >= 6.5 ? 5 : 2;
       onAddStars(stars);
+      onCompleteMockExam?.({
+        subject: selectedSubject,
+        milestoneId: selectedMilestoneId,
+        title: currentExam.title,
+        correctCount,
+        total,
+        score10,
+        starsEarned: stars,
+      });
     }
   };
 

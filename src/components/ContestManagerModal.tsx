@@ -64,6 +64,8 @@ interface ContestManagerModalProps {
   currentUser: UserAccount | null;
   onOpenTestContest: (contest: ContestItem) => void;
   onPrintContest?: (contest: ContestItem) => void;
+  embedded?: boolean;
+  initialTab?: 'classes' | 'students' | 'contests';
 }
 
 interface CreatedCredentialRow {
@@ -83,12 +85,14 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
   currentUser,
   onOpenTestContest,
   onPrintContest,
+  embedded = false,
+  initialTab,
 }) => {
   const canManage = currentUser?.role === 'teacher' || currentUser?.role === 'admin';
   const isAdmin = currentUser?.role === 'admin';
 
   const [activeTab, setActiveTab] = useState<'classes' | 'students' | 'contests'>(
-    canManage ? 'classes' : 'contests'
+    initialTab || (canManage ? 'classes' : 'contests')
   );
   const [contests, setContests] = useState<ContestItem[]>([]);
   const [submissions, setSubmissions] = useState<ContestSubmissionRecord[]>([]);
@@ -157,15 +161,17 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  const visible = embedded || isOpen;
+
   useEffect(() => {
-    if (!isOpen) return;
-    setActiveTab(canManage ? 'classes' : 'contests');
+    if (!visible) return;
+    setActiveTab(initialTab || (canManage ? 'classes' : 'contests'));
     if (currentUser?.schoolName) {
       setStudentSchool((prev) => prev || currentUser.schoolName);
       setClassSchoolName((prev) => prev || currentUser.schoolName);
     }
     fetchData();
-  }, [isOpen, canManage]);
+  }, [visible, canManage, initialTab]);
 
   const fetchData = async () => {
     setLoading(true);
@@ -850,39 +856,58 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
   // Strict authorization scoping for students (class, group, individual, or all)
   const filteredContests = contests.filter((c) => canStudentAccessContest(c, currentUser));
 
-  if (!isOpen) return null;
+  if (!visible) return null;
 
-  return (
-    <div className="no-print fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white border border-slate-200 rounded-3xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+  const panelBody = (
+      <div
+        className={
+          embedded
+            ? 'bg-white border border-slate-200 rounded-2xl w-full flex flex-col overflow-hidden'
+            : 'bg-white border border-slate-200 rounded-3xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl'
+        }
+      >
         {/* Header */}
-        <div className="bg-sky-700 px-6 py-5 text-white flex items-center justify-between">
+        <div
+          className={
+            embedded
+              ? 'px-6 py-5 border-b border-slate-200 bg-white flex items-center justify-between'
+              : 'bg-sky-700 px-6 py-5 text-white flex items-center justify-between'
+          }
+        >
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-white/20 flex items-center justify-center">
-              <School className="w-6 h-6 text-white" />
+            <div
+              className={
+                embedded
+                  ? 'w-10 h-10 rounded-xl bg-sky-50 border border-sky-200 flex items-center justify-center'
+                  : 'w-10 h-10 rounded-2xl bg-white/20 flex items-center justify-center'
+              }
+            >
+              <School className={embedded ? 'w-5 h-5 text-sky-700' : 'w-6 h-6 text-white'} />
             </div>
             <div>
-              <h2 className="text-lg font-bold">
+              <h2 className={embedded ? 'text-lg font-bold text-slate-900' : 'text-lg font-bold'}>
                 {canManage
                   ? 'Quản Lý Lớp Học, Tài Khoản Học Sinh & Kỳ Thi'
-                  : 'Kỳ Thi & Bài Tập Theo Lớp'}
+                  : 'Kỳ Thi & Bài Tập Giáo Viên Giao'}
               </h2>
-              <p className="text-xs text-sky-100">
+              <p className={embedded ? 'text-xs text-slate-500' : 'text-xs text-sky-100'}>
                 {canManage
-                  ? 'Tạo tài khoản học sinh đầy đủ hồ sơ, tạo lớp học, thêm học sinh vào lớp và giao kỳ thi'
+                  ? 'Tạo tài khoản học sinh đầy đủ hồ sơ, tạo lớp học, thêm học sinh vào lớp và giao kỳ thi linh hoạt'
                   : currentUser?.className
-                    ? `Kỳ thi dành cho học sinh ${currentUser.className}`
+                    ? `Bài tập & kỳ thi dành cho học sinh ${currentUser.className}`
                     : 'Danh sách kỳ thi lớp đang mở'}
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 text-white/80 hover:text-white rounded-lg hover:bg-white/10 cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          {!embedded && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 text-white/80 hover:text-white rounded-lg hover:bg-white/10 cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          )}
         </div>
 
         {/* Sub-tabs */}
@@ -2285,6 +2310,15 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
           )}
         </div>
       </div>
+  );
+
+  if (embedded) {
+    return panelBody;
+  }
+
+  return (
+    <div className="no-print fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+      {panelBody}
     </div>
   );
 };

@@ -12,7 +12,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { addDoc, collection, doc, increment, setDoc } from 'firebase/firestore';
+import { addDoc, collection, doc, increment, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { ContestItem, ContestSubmissionRecord, UserAccount } from '../types';
 import { checkContestAnswer, getExamTypeShortLabel } from '../utils/contestHelpers';
@@ -118,7 +118,8 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
     });
     setSubmitted(true);
 
-    if (currentUser?.uid) {
+    if (currentUser?.uid && currentUser.role === 'student') {
+      const contestPoints = Math.round(correctCount * 12) + 15 + starsEarned * 2;
       const payload: Omit<ContestSubmissionRecord, 'id'> = {
         contestId: contest.id,
         contestTitle: contest.title,
@@ -137,11 +138,12 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
 
       try {
         const docRef = await addDoc(collection(db, 'contest_submissions'), payload);
-        await setDoc(
-          doc(db, 'users', currentUser.uid),
-          { stars: increment(starsEarned) },
-          { merge: true }
-        ).catch(() => {});
+        await updateDoc(doc(db, 'users', currentUser.uid), {
+          stars: increment(starsEarned),
+          competitionPoints: increment(contestPoints),
+          contestsCount: increment(1),
+          lastActiveDate: new Date().toISOString().slice(0, 10),
+        }).catch(() => {});
         onSubmissionSaved?.({ id: docRef.id, ...payload }, starsEarned);
       } catch {
         // Keep local result visible even if offline
@@ -460,6 +462,12 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
                     </div>
                   </div>
                 </div>
+              </div>
+            )}
+
+            {currentUser && currentUser.role !== 'student' && (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 font-medium">
+                Chế độ xem thử của {currentUser.role === 'admin' ? 'Admin' : 'Giáo viên'}: kết quả này không lưu vào bảng xếp hạng thi đua của học sinh.
               </div>
             )}
 
