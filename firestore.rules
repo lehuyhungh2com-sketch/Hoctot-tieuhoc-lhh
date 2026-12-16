@@ -1,0 +1,90 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'lehuyhung.h2com@gmail.com' ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+      );
+    }
+
+    function isTeacher() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'teacher' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('disabled', false) != true &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('pendingApproval', false) != true;
+    }
+
+    function isStaff() {
+      return isAdmin() || isTeacher();
+    }
+
+    function authSettingsDoc() {
+      return get(/databases/$(database)/documents/system_settings/auth).data;
+    }
+
+    function teacherSelfRegisterAllowed() {
+      return exists(/databases/$(database)/documents/system_settings/auth) &&
+        authSettingsDoc().get('allowTeacherSelfRegister', false) == true &&
+        (
+          authSettingsDoc().get('requireAdminApproval', true) != true ||
+          request.resource.data.get('pendingApproval', false) == true
+        );
+    }
+
+    // Public read of auth toggle (never contains passwords or plaintext codes); only Admin can modify
+    match /system_settings/auth {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /users/{userId} {
+      allow read: if isSignedIn();
+
+      // Admin can create/update any user; Teacher can create student accounts;
+      // Self-registering teacher only allowed if Admin enabled allowTeacherSelfRegister;
+      // Students cannot self-register or escalate role/disabled/pendingApproval/classId.
+      allow create: if isAdmin()
+        || (isTeacher() && request.resource.data.role == 'student')
+        || (isSignedIn() && request.auth.uid == userId && request.resource.data.role == 'teacher' && teacherSelfRegisterAllowed());
+
+      allow update: if isAdmin()
+        || (isTeacher() && resource.data.role == 'student' && request.resource.data.role == 'student')
+        || (isSignedIn() && request.auth.uid == userId
+            && request.resource.data.role == resource.data.role
+            && request.resource.data.get('disabled', false) == resource.data.get('disabled', false)
+            && request.resource.data.get('pendingApproval', false) == resource.data.get('pendingApproval', false)
+            && request.resource.data.get('classId', '') == resource.data.get('classId', ''));
+
+      allow delete: if isAdmin();
+    }
+
+    match /classes/{classId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isStaff();
+    }
+
+    match /contests/{contestId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isStaff();
+    }
+
+    match /attempts/{attemptId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+
+    match /contest_submissions/{subId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+  }
+}

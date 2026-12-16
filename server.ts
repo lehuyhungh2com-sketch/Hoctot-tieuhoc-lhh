@@ -1,0 +1,622 @@
+import 'dotenv/config';
+import express, { Request, Response } from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const MODEL_NAME = 'gemini-4-hydrogen';
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('MISSING_API_KEY');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function handleAiError(res: Response, error: unknown, fallbackMsg: string) {
+  const errMsg = error instanceof Error ? error.message : String(error);
+  console.error('[Gemini API Error]:', errMsg);
+  if (errMsg === 'MISSING_API_KEY' || errMsg.includes('API_KEY_INVALID') || errMsg.includes('PERMISSION_DENIED')) {
+    return res.status(403).json({
+      error: 'Chưa cấu hình hoặc khóa API Gemini không hợp lệ. Vui lòng kiểm tra trong mục Settings > Secrets.',
+    });
+  }
+  if (errMsg.includes('RESOURCE_EXHAUSTED') || errMsg.includes('429')) {
+    return res.status(429).json({
+      error: 'Hệ thống AI đang bận hoặc hết lượt dùng miễn phí. Con hãy đợi một lát rồi thử lại nhé!',
+    });
+  }
+  return res.status(502).json({
+    error: fallbackMsg,
+  });
+}
+
+type Subject = 'math' | 'vietnamese' | 'english';
+
+function normalizeSubject(raw: unknown): Subject {
+  if (raw === 'vietnamese') return 'vietnamese';
+  if (raw === 'english') return 'english';
+  return 'math';
+}
+
+function getSubjectFullLabel(subject: Subject): string {
+  if (subject === 'vietnamese') return 'Tiếng Việt lớp 4 (Kết nối tri thức với cuộc sống)';
+  if (subject === 'english') return 'Tiếng Anh lớp 4 (Global Success)';
+  return 'Toán lớp 4 (Kết nối tri thức với cuộc sống)';
+}
+
+function getSubjectShortLabel(subject: Subject): string {
+  if (subject === 'vietnamese') return 'Tiếng Việt lớp 4';
+  if (subject === 'english') return 'Tiếng Anh lớp 4';
+  return 'Toán lớp 4';
+}
+
+const TUTOR_SYSTEM_PROMPT = `Bạn là "Thầy/Cô AI" — một gia sư tiểu học thân thiện, kiên nhẫn, chuyên dạy học sinh lớp 4 (9-10 tuổi) theo chương trình SGK Việt Nam ("Kết nối tri thức với cuộc sống" môn Toán và Tiếng Việt, và "Global Success" môn Tiếng Anh).
+Quy tắc xưng hô BẮT BUỘC:
+- Luôn xưng là "Thầy/Cô AI" và gọi học sinh là "con".
+- Ngôn ngữ trong sáng, ấm áp, khích lệ trẻ em, ngắn gọn, dễ hiểu, không dùng thuật ngữ phức tạp.`;
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '20mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
+  // 1. Step-by-step Hint (never gives away final answer)
+  app.post('/api/ai/hint', async (req: Request, res: Response) => {
+    try {
+      const { subject, topic, prompt, options, passage } = req.body ?? {};
+      if (typeof prompt !== 'string' || !prompt.trim()) {
+        return res.status(400).json({ error: 'Thiếu nội dung câu hỏi.' });
+      }
+
+      const ai = getAiClient();
+      const normSubject = normalizeSubject(subject);
+      const userContent = [
+        `Môn học: ${getSubjectFullLabel(normSubject)}`,
+        topic ? `Chủ đề: ${topic}` : '',
+        passage ? `Đoạn văn tham khảo: ${passage}` : '',
+        `Đề bài: ${prompt}`,
+        Array.isArray(options) && options.length > 0 ? `Các lựa chọn/từ gợi ý: ${options.join(' | ')}` : '',
+        '',
+        'Nhiệm vụ: Hãy đưa ra MỘT gợi ý gồm 1 đến 2 bước tư duy ngắn gọn (hoặc giải thích từ khóa/biện pháp tu từ/từ loại nếu là Tiếng Việt, hoặc dịch nghĩa từ khóa chính nếu là Tiếng Anh) để giúp con tự tìm ra kết quả.',
+        'TUYỆT ĐỐI KHÔNG tiết lộ đáp án cuối cùng hay viết sẵn phép tính/câu trả lời ra kết quả.',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const response = await ai.models.generateContent({
+        model: MODEL_NAME,
+        contents: userContent,
+        config: {
+          systemInstruction: TUTOR_SYSTEM_PROMPT,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+
+      return res.json({
+        hint: (response.text ?? 'Con hãy đọc kỹ lại đề bài và chú ý các từ khóa quan trọng nhé!').trim(),
+      });
+    } catch (error) {
+      return handleAiError(res, error, 'Không thể lấy gợi ý từ Thầy/Cô AI lúc này. Con thử lại sau nhé!');
+    }
+  });
+
+  // 2. Check Answer & Analyze Error
+  app.post('/api/ai/check', async (req: Request, res: Response) => {
+    try {
+      const { subject, topic, prompt, expectedAnswer, studentAnswer, explanation, passage } = req.body ?? {};
+      if (typeof prompt !== 'string' || typeof studentAnswer !== 'string') {
+        return res.status(400).json({ error: 'Dữ liệu kiểm tra bài làm không hợp lệ.' });
+      }
+
+      const ai = getAiClient();
+      const normSubject = normalizeSubject(subject);
+      const userContent = [
+        `Môn học: ${getSubjectShortLabel(normSubject)}`,
+        topic ? `Chủ đề: ${topic}` : '',
+        passage ? `Đoạn văn: ${passage}` : '',
+        `Đề bài: ${prompt}`,
+        `Đáp án chuẩn tham khảo: ${expectedAnswer ?? ''}`,
+        explanation ? `Giải thích chuẩn: ${explanation}` : '',
+        `Bài làm của con: ${studentAnswer}`,
+        '',
+        'Hãy chấm bài của con:',
+        '- Chấp nhận các cách viết tương đương hợp lý (ví dụ viết hoa/thường, có/không có dấu chấm cuối câu, khoảng trắng thừa, phân số/số tương đương, hoặc câu/đoạn văn Tiếng Việt diễn đạt đúng ý, đúng yêu cầu đề bài và rõ nghĩa).',
+        '- Nếu ĐÚNG: Chúc mừng con thật vui, khen ngợi và giải thích ngắn gọn vì sao đúng.',
+        '- Nếu SAI: Chỉ ra nhẹ nhàng con đang bị nhầm ở bước nào, lỗi chính tả/ngữ pháp hay ý nào chưa đủ, động viên con bình tĩnh suy nghĩ lại và khuyến khích con làm lại (không chê bai, giữ giọng Thầy/Cô AI ấm áp).',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const response = await ai.models.generateContent({
+        model: MODEL_NAME,
+        contents: userContent,
+        config: {
+          systemInstruction: TUTOR_SYSTEM_PROMPT,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              isCorrect: {
+                type: Type.BOOLEAN,
+                description: 'True nếu câu trả lời của học sinh đúng về mặt toán học hoặc tiếng Anh.',
+              },
+              feedback: {
+                type: Type.STRING,
+                description: 'Lời nhận xét của Thầy/Cô AI xưng Thầy/Cô AI gọi con.',
+              },
+            },
+            required: ['isCorrect', 'feedback'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim());
+      return res.json({
+        isCorrect: Boolean(parsed.isCorrect),
+        feedback: typeof parsed.feedback === 'string' ? parsed.feedback : 'Con hãy kiểm tra lại bài làm của mình nhé!',
+      });
+    } catch (error) {
+      return handleAiError(res, error, 'Thầy/Cô AI chưa chấm được câu này. Con thử bấm nộp lại nhé!');
+    }
+  });
+
+  // 3. Generate Similar Practice Question
+  app.post('/api/ai/similar-question', async (req: Request, res: Response) => {
+    try {
+      const { subject, topic, prompt, answer, level } = req.body ?? {};
+      if (typeof prompt !== 'string' || !prompt.trim()) {
+        return res.status(400).json({ error: 'Thiếu đề bài mẫu.' });
+      }
+
+      const ai = getAiClient();
+      const normSubject = normalizeSubject(subject);
+      const userContent = [
+        `Hãy tạo MỘT câu hỏi luyện tập mới cho học sinh lớp 4 tương tự câu mẫu sau:`,
+        `Môn: ${getSubjectFullLabel(normSubject)}`,
+        `Mức độ: ${level === 'advanced' ? 'Thử thách nâng cao (tư duy)' : 'Cơ bản chuẩn SGK'}`,
+        topic ? `Chủ đề: ${topic}` : '',
+        `Câu mẫu: ${prompt}`,
+        `Đáp án mẫu: ${answer ?? ''}`,
+        '',
+        'Yêu cầu:',
+        '- Giữ nguyên dạng bài (toán học, luyện từ và câu/chính tả/đọc hiểu Tiếng Việt, hoặc ngữ pháp/từ vựng Tiếng Anh) của câu mẫu, nhưng thay đổi hoàn toàn số liệu, ngữ liệu, tên nhân vật hoặc tình huống (tự sáng tác ngữ liệu trong sáng cho Tiếng Việt).',
+        '- Đảm bảo đáp án chính xác 100%, phù hợp trình độ lớp 4.',
+        normSubject === 'english'
+          ? '- Nếu là trắc nghiệm (mcq), có đúng 4 đáp án hợp lý. Trường speakText chứa câu tiếng Anh cần đọc.'
+          : normSubject === 'vietnamese'
+            ? '- Nếu là trắc nghiệm (mcq), có đúng 4 đáp án tiếng Việt rõ ràng. Nếu điền đáp án (fill), đáp án ngắn gọn, chuẩn chính tả.'
+            : '- Nếu là trắc nghiệm (mcq), có đúng 4 đáp án số/đơn vị rõ ràng. Nếu điền đáp án (fill), đáp án ngắn gọn dễ gõ.',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const response = await ai.models.generateContent({
+        model: MODEL_NAME,
+        contents: userContent,
+        config: {
+          systemInstruction: TUTOR_SYSTEM_PROMPT,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              prompt: { type: Type.STRING },
+              type: { type: Type.STRING, description: "'mcq' hoặc 'fill'" },
+              options: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: 'Mảng 4 lựa chọn nếu type là mcq, hoặc mảng rỗng nếu là fill',
+              },
+              answer: { type: Type.STRING },
+              explanation: { type: Type.STRING },
+              hint: { type: Type.STRING },
+              speakText: { type: Type.STRING, description: 'Câu tiếng Anh để phát âm (chỉ dùng nếu môn Tiếng Anh)' },
+            },
+            required: ['prompt', 'type', 'answer', 'explanation', 'hint'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim());
+      return res.json({
+        question: {
+          id: `ai-sim-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          subject: normSubject,
+          topic: typeof topic === 'string' && topic ? topic : getSubjectShortLabel(normSubject),
+          level: level === 'advanced' ? 'advanced' : 'basic',
+          cognitiveLevel: level === 'advanced' ? 3 : 2,
+          part: parsed.type === 'mcq' ? 'trac_nghiem' : 'tu_luan',
+          type: parsed.type === 'mcq' && Array.isArray(parsed.options) && parsed.options.length >= 2 ? 'mcq' : 'fill',
+          prompt: parsed.prompt,
+          options: Array.isArray(parsed.options) ? parsed.options : undefined,
+          answer: String(parsed.answer ?? '').trim(),
+          explanation: String(parsed.explanation ?? ''),
+          hint: String(parsed.hint ?? ''),
+          speakText:
+            normSubject === 'english' && typeof parsed.speakText === 'string' && parsed.speakText
+              ? parsed.speakText
+              : undefined,
+          isAiGenerated: true,
+        },
+      });
+    } catch (error) {
+      return handleAiError(res, error, 'Không thể tạo bài tương tự lúc này. Con thử lại sau nhé!');
+    }
+  });
+
+  // 3b. Generate Extra Practice Questions for a Week Lesson
+  app.post('/api/ai/generate-week-practice', async (req: Request, res: Response) => {
+    try {
+      const { subject, semester, week, title, topic, count = 3, difficulty = 'all' } = req.body ?? {};
+      const ai = getAiClient();
+      const normSubject = normalizeSubject(subject);
+      const numQuestions = Math.min(Math.max(Number(count) || 3, 1), 5);
+
+      const promptText = `Hãy tạo ${numQuestions} câu hỏi bài tập luyện tập bổ sung mới cho học sinh lớp 4 theo chương trình SGK Việt Nam:
+Môn: ${getSubjectFullLabel(normSubject)}
+Học kỳ: ${semester === 'hk2' ? 'Học kỳ 2 (Tập 2)' : 'Học kỳ 1 (Tập 1)'}
+Tuần học: Tuần ${week ?? 1}
+Tên bài: ${title ?? 'Bài học trong tuần'}
+Chuyên đề: ${topic ?? 'Kiến thức chuẩn SGK'}
+Mức độ yêu cầu: ${difficulty === 'advanced' ? 'Nâng cao / Tư duy' : difficulty === 'basic' ? 'Cơ bản chuẩn SGK' : 'Kết hợp cả cơ bản và nâng cao'}
+
+Yêu cầu chi tiết:
+1. Nội dung bám sát 100% chương trình SGK lớp 4 của tuần này.
+2. Đa dạng hình thức: trắc nghiệm (mcq với 4 phương án) hoặc tự luận / điền đáp án ngắn gọn (fill), hoặc sắp xếp từ/cụm từ thành câu (reorder nếu là Tiếng Việt hoặc Tiếng Anh).
+3. Đảm bảo đáp án (answer) chính xác tuyệt đối.
+4. Mỗi câu phải có:
+   - hint: Gợi ý tư duy từng bước (không tiết lộ đáp án).
+   - explanation: Lời giải thích chi tiết, ân cần, giọng Thầy/Cô AI gọi con.
+   - level: 'basic' hoặc 'advanced'.
+   - speakText: Câu tiếng Anh để máy đọc phát âm (CHỈ điền nếu là môn Tiếng Anh).`;
+
+      const response = await ai.models.generateContent({
+        model: MODEL_NAME,
+        contents: promptText,
+        config: {
+          systemInstruction: TUTOR_SYSTEM_PROMPT,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    prompt: { type: Type.STRING },
+                    type: { type: Type.STRING, description: "'mcq', 'fill' hoặc 'reorder'" },
+                    options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    answer: { type: Type.STRING },
+                    hint: { type: Type.STRING },
+                    explanation: { type: Type.STRING },
+                    level: { type: Type.STRING, description: "'basic' hoặc 'advanced'" },
+                    speakText: { type: Type.STRING },
+                  },
+                  required: ['prompt', 'type', 'answer', 'hint', 'explanation', 'level'],
+                },
+              },
+            },
+            required: ['questions'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const generatedQuestions = Array.isArray(parsed.questions)
+        ? parsed.questions.map((q: Record<string, unknown>, idx: number) => {
+            const opts = Array.isArray(q.options) ? q.options.map(String).filter(Boolean) : undefined;
+            const qType = q.type === 'mcq' && opts && opts.length >= 2 ? 'mcq' : q.type === 'reorder' ? 'reorder' : 'fill';
+            const qLevel = q.level === 'advanced' ? ('advanced' as const) : ('basic' as const);
+            return {
+              id: `ai-week-${week ?? 1}-${Date.now()}-${idx}`,
+              subject: normSubject,
+              topic: String(topic ?? getSubjectShortLabel(normSubject)),
+              semester: semester === 'hk2' ? ('hk2' as const) : ('hk1' as const),
+              week: Number(week) || 1,
+              level: qLevel,
+              cognitiveLevel: qLevel === 'advanced' ? (3 as const) : (2 as const),
+              part: qType === 'mcq' ? ('trac_nghiem' as const) : ('tu_luan' as const),
+              type: qType,
+              prompt: String(q.prompt ?? `Bài tập bổ sung ${idx + 1}`),
+              options: opts,
+              answer: String(q.answer ?? '').trim(),
+              hint: String(q.hint ?? 'Con đọc kỹ đề bài và giải từng bước nhé!'),
+              explanation: String(q.explanation ?? ''),
+              speakText:
+                normSubject === 'english' && typeof q.speakText === 'string' && q.speakText
+                  ? q.speakText
+                  : undefined,
+              isAiGenerated: true,
+            };
+          })
+        : [];
+
+      return res.json({
+        questions: generatedQuestions,
+      });
+    } catch (error) {
+      return handleAiError(res, error, 'Thầy/Cô AI chưa kịp soạn thêm câu hỏi mới. Con thử bấm lại nhé!');
+    }
+  });
+
+  // 4. Scan Worksheet Image via Gemini Multimodal Vision
+  app.post('/api/ai/scan-worksheet', async (req: Request, res: Response) => {
+    try {
+      const { imageBase64, mimeType, subjectHint } = req.body ?? {};
+      if (typeof imageBase64 !== 'string' || !imageBase64.trim()) {
+        return res.status(400).json({ error: 'Vui lòng chọn hoặc chụp ảnh phiếu bài tập trước.' });
+      }
+      const allowedMimes = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'];
+      const cleanMime = allowedMimes.includes(mimeType) ? mimeType : 'image/jpeg';
+
+      // Strip data URI prefix if present
+      const pureBase64 = imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64;
+      if (!pureBase64 || pureBase64.length > 18 * 1024 * 1024) {
+        return res.status(400).json({ error: 'Ảnh quá lớn hoặc không hợp lệ (tối đa khoảng 12MB).' });
+      }
+
+      const ai = getAiClient();
+      const subjectInstruction =
+        subjectHint === 'math'
+          ? 'Môn học của phiếu là: Toán lớp 4 ("math").'
+          : subjectHint === 'vietnamese'
+            ? 'Môn học của phiếu là: Tiếng Việt lớp 4 ("vietnamese").'
+            : subjectHint === 'english'
+              ? 'Môn học của phiếu là: Tiếng Anh lớp 4 ("english").'
+              : 'Hãy tự nhận diện môn học của phiếu là Toán ("math"), Tiếng Việt ("vietnamese") hay Tiếng Anh ("english").';
+
+      const promptText = `Hãy đọc kỹ hình ảnh phiếu bài tập lớp 4 này và số hóa toàn bộ các câu hỏi thành JSON chuẩn để học sinh làm bài trực tiếp trên web.
+${subjectInstruction}
+Yêu cầu:
+1. Đặt tiêu đề ngắn gọn, rõ ràng cho phiếu (ví dụ: "Phiếu Toán tuần 12 - Phép nhân", "Phiếu Tiếng Việt tuần 10 - Biện pháp nhân hóa" hoặc "Phiếu Tiếng Anh Unit 5").
+2. Trích xuất đầy đủ từng câu hỏi có trong ảnh. Nếu câu có sẵn A, B, C, D thì đặt type là "mcq" và đưa đủ các lựa chọn (bỏ ký tự A., B., C., D. ở đầu mỗi lựa chọn nếu gọn, hoặc giữ nguyên nội dung chính, và answer phải khớp chính xác với 1 phần tử trong options). Nếu câu tự luận / điền số / điền từ / tính toán / viết câu, đặt type là "fill" và answer là đáp án ngắn gọn chuẩn xác.
+3. Với mỗi câu hỏi, tự giải cẩn thận để cung cấp:
+   - answer: Đáp án đúng chính xác.
+   - hint: 1 gợi ý từng bước ngắn (không lộ đáp án).
+   - explanation: Lời giải chi tiết dễ hiểu cho học sinh lớp 4 (xưng Thầy/Cô AI, gọi con).
+   - topic: Tên chuyên đề ngắn (ví dụ: "Phép nhân số có nhiều chữ số", "Biện pháp nhân hóa", "Thì hiện tại tiếp diễn").
+   - speakText: CHỈ nếu là môn Tiếng Anh, ghi câu/từ tiếng Anh cần đọc để phát âm.`;
+
+      const response = await ai.models.generateContent({
+        model: MODEL_NAME,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: cleanMime,
+                data: pureBase64,
+              },
+            },
+            { text: promptText },
+          ],
+        },
+        config: {
+          systemInstruction: TUTOR_SYSTEM_PROMPT,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              subject: { type: Type.STRING, description: "'math', 'vietnamese' hoặc 'english'" },
+              summary: { type: Type.STRING },
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    prompt: { type: Type.STRING },
+                    type: { type: Type.STRING, description: "'mcq' hoặc 'fill'" },
+                    options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    answer: { type: Type.STRING },
+                    hint: { type: Type.STRING },
+                    explanation: { type: Type.STRING },
+                    topic: { type: Type.STRING },
+                    speakText: { type: Type.STRING },
+                  },
+                  required: ['prompt', 'type', 'answer', 'hint', 'explanation', 'topic'],
+                },
+              },
+            },
+            required: ['title', 'subject', 'questions'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const subject: Subject =
+        subjectHint === 'math' || subjectHint === 'vietnamese' || subjectHint === 'english'
+          ? subjectHint
+          : normalizeSubject(parsed.subject);
+
+      const questions = Array.isArray(parsed.questions)
+        ? parsed.questions.map((q: Record<string, unknown>, idx: number) => {
+            const opts = Array.isArray(q.options) ? q.options.map(String).filter(Boolean) : [];
+            const isMcq = q.type === 'mcq' && opts.length >= 2;
+            return {
+              id: `scan-${Date.now()}-${idx}`,
+              subject,
+              topic: typeof q.topic === 'string' && q.topic ? q.topic : 'Phiếu bài tập của cô',
+              level: 'basic' as const,
+              cognitiveLevel: 2 as const,
+              part: isMcq ? ('trac_nghiem' as const) : ('tu_luan' as const),
+              type: isMcq ? ('mcq' as const) : ('fill' as const),
+              prompt: String(q.prompt ?? `Câu ${idx + 1}`),
+              options: isMcq ? opts : undefined,
+              answer: String(q.answer ?? '').trim(),
+              hint: String(q.hint ?? 'Con đọc kỹ đề bài và làm từng bước nhé.'),
+              explanation: String(q.explanation ?? ''),
+              speakText:
+                subject === 'english' && typeof q.speakText === 'string' && q.speakText
+                  ? q.speakText
+                  : undefined,
+              isAiGenerated: true,
+            };
+          })
+        : [];
+
+      if (questions.length === 0) {
+        return res.status(422).json({
+          error: 'AI chưa đọc rõ câu hỏi trong ảnh. Con hoặc bố mẹ hãy chụp ảnh rõ nét, đủ ánh sáng hơn rồi thử lại nhé!',
+        });
+      }
+
+      return res.json({
+        worksheet: {
+          id: `ws-${Date.now()}`,
+          title: typeof parsed.title === 'string' && parsed.title ? parsed.title : 'Phiếu bài tập của cô',
+          subject,
+          summary: typeof parsed.summary === 'string' ? parsed.summary : '',
+          createdAt: new Date().toISOString(),
+          questions,
+        },
+      });
+    } catch (error) {
+      return handleAiError(res, error, 'Không thể số hóa ảnh phiếu bài tập lúc này. Vui lòng thử lại!');
+    }
+  });
+
+  // 5. Clone / Generate Similar Worksheet Set from an existing worksheet
+  app.post('/api/ai/clone-worksheet', async (req: Request, res: Response) => {
+    try {
+      const { title, subject, questions } = req.body ?? {};
+      if (!Array.isArray(questions) || questions.length === 0) {
+        return res.status(400).json({ error: 'Phiếu mẫu không có câu hỏi.' });
+      }
+
+      const ai = getAiClient();
+      const normSubject = normalizeSubject(subject);
+      const sampleList = questions
+        .slice(0, 12)
+        .map((q: { prompt: string; type: string; answer: string; topic?: string }, i: number) =>
+          `Câu ${i + 1} [${q.type}] (${q.topic ?? ''}): ${q.prompt} -> Đáp án: ${q.answer}`
+        )
+        .join('\n');
+
+      const promptText = `Dựa vào bộ phiếu bài tập gốc "${title ?? 'Phiếu bài tập'}" môn ${getSubjectShortLabel(normSubject)} dưới đây, hãy sinh ra MỘT PHIẾU BÀI TẬP MỚI gồm ${Math.min(questions.length, 10)} câu hỏi tương tự.
+Yêu cầu:
+- Giữ nguyên dạng bài, cấu trúc kiến thức và mức độ khó của từng câu tương ứng, nhưng ĐỔI MỚI toàn bộ số liệu, ngữ liệu, tên nhân vật, đồ vật, tình huống hoặc từ vựng cùng chủ đề.
+- Đáp án phải chính xác tuyệt đối.
+- Cung cấp đủ hint (không lộ đáp án) và explanation (giọng Thầy/Cô AI).
+
+Phiếu gốc:
+${sampleList}`;
+
+      const response = await ai.models.generateContent({
+        model: MODEL_NAME,
+        contents: promptText,
+        config: {
+          systemInstruction: TUTOR_SYSTEM_PROMPT,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              summary: { type: Type.STRING },
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    prompt: { type: Type.STRING },
+                    type: { type: Type.STRING },
+                    options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    answer: { type: Type.STRING },
+                    hint: { type: Type.STRING },
+                    explanation: { type: Type.STRING },
+                    topic: { type: Type.STRING },
+                    speakText: { type: Type.STRING },
+                  },
+                  required: ['prompt', 'type', 'answer', 'hint', 'explanation', 'topic'],
+                },
+              },
+            },
+            required: ['title', 'questions'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const newQuestions = Array.isArray(parsed.questions)
+        ? parsed.questions.map((q: Record<string, unknown>, idx: number) => {
+            const opts = Array.isArray(q.options) ? q.options.map(String).filter(Boolean) : [];
+            const isMcq = q.type === 'mcq' && opts.length >= 2;
+            return {
+              id: `clone-${Date.now()}-${idx}`,
+              subject: normSubject,
+              topic: typeof q.topic === 'string' && q.topic ? q.topic : 'Luyện tập mở rộng',
+              level: 'basic' as const,
+              cognitiveLevel: 2 as const,
+              part: isMcq ? ('trac_nghiem' as const) : ('tu_luan' as const),
+              type: isMcq ? ('mcq' as const) : ('fill' as const),
+              prompt: String(q.prompt ?? `Câu ${idx + 1}`),
+              options: isMcq ? opts : undefined,
+              answer: String(q.answer ?? '').trim(),
+              hint: String(q.hint ?? ''),
+              explanation: String(q.explanation ?? ''),
+              speakText:
+                normSubject === 'english' && typeof q.speakText === 'string' && q.speakText
+                  ? q.speakText
+                  : undefined,
+              isAiGenerated: true,
+            };
+          })
+        : [];
+
+      return res.json({
+        worksheet: {
+          id: `ws-clone-${Date.now()}`,
+          title: typeof parsed.title === 'string' && parsed.title ? parsed.title : `${title} (Đề tương tự)`,
+          subject: normSubject,
+          summary: typeof parsed.summary === 'string' ? parsed.summary : 'Bộ đề luyện tập tương tự do Thầy/Cô AI biên soạn',
+          createdAt: new Date().toISOString(),
+          questions: newQuestions,
+        },
+      });
+    } catch (error) {
+      return handleAiError(res, error, 'Không thể sinh bộ đề tương tự lúc này. Con thử lại sau nhé!');
+    }
+  });
+
+  // Vite integration in development or static serving in production
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Học Tốt 4 server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

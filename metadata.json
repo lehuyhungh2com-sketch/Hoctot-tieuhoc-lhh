@@ -1,0 +1,6 @@
+{
+  "name": "Học Tốt 4",
+  "description": "Ứng dụng học tập tương tác Toán, Tiếng Việt (Kết nối tri thức) và Tiếng Anh (Global Success) lớp 4 cả năm học, tích hợp Gia sư AI, quét phiếu bài tập và in A4.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,138 @@
+{
+  "entities": {
+    "User": {
+      "description": "User profile for admin, teachers, and students",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 100 },
+        "email": { "type": "string", "maxLength": 150 },
+        "username": { "type": "string", "maxLength": 80 },
+        "dateOfBirth": { "type": "string", "maxLength": 20 },
+        "role": { "type": "string", "enum": ["admin", "teacher", "student"] },
+        "schoolName": { "type": "string", "maxLength": 150 },
+        "classId": { "type": "string", "maxLength": 64 },
+        "className": { "type": "string", "maxLength": 100 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "disabled": { "type": "boolean" },
+        "pendingApproval": { "type": "boolean" },
+        "stars": { "type": "number" },
+        "streakDays": { "type": "number" },
+        "createdAt": { "type": "string" }
+      }
+    },
+    "SystemAuthSettings": {
+      "description": "Admin-controlled registration lock and invite policy",
+      "properties": {
+        "allowTeacherSelfRegister": { "type": "boolean" },
+        "requireAdminApproval": { "type": "boolean" },
+        "inviteCodeHash": { "type": "string", "maxLength": 128 },
+        "hasInviteCode": { "type": "boolean" },
+        "adminBootstrapped": { "type": "boolean" },
+        "updatedAt": { "type": "string" }
+      }
+    },
+    "Classroom": {
+      "description": "Teacher-managed class group",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 100 },
+        "schoolName": { "type": "string", "maxLength": 150 },
+        "classCode": { "type": "string", "maxLength": 32 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "teacherName": { "type": "string", "maxLength": 100 },
+        "studentIds": { "type": "array" },
+        "createdAt": { "type": "string" }
+      }
+    },
+    "Attempt": {
+      "description": "Student lesson attempt and practice result",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 100 },
+        "subject": { "type": "string", "enum": ["math", "vietnamese", "english"] },
+        "topic": { "type": "string", "maxLength": 150 },
+        "weekId": { "type": "string", "maxLength": 64 },
+        "score": { "type": "number" },
+        "total": { "type": "number" },
+        "isCorrect": { "type": "boolean" },
+        "createdAt": { "type": "string" }
+      }
+    },
+    "Contest": {
+      "description": "Teacher-created exam or weekly contest",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 150 },
+        "subject": { "type": "string", "enum": ["math", "vietnamese", "english"] },
+        "examType": { "type": "string", "maxLength": 40 },
+        "scopeLabel": { "type": "string", "maxLength": 200 },
+        "difficultyFilter": { "type": "string", "enum": ["all", "basic", "advanced"] },
+        "durationMinutes": { "type": "number" },
+        "assignTargetType": { "type": "string", "enum": ["all", "class", "student_group", "individual"] },
+        "classId": { "type": "string", "maxLength": 64 },
+        "className": { "type": "string", "maxLength": 100 },
+        "assignedStudentIds": { "type": "array" },
+        "assignedStudentNames": { "type": "array" },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "teacherName": { "type": "string", "maxLength": 100 },
+        "startDate": { "type": "string" },
+        "endDate": { "type": "string" },
+        "questionsCount": { "type": "number" },
+        "createdAt": { "type": "string" }
+      }
+    },
+    "ContestSubmission": {
+      "description": "Student submission for a teacher contest",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "contestId": { "type": "string", "maxLength": 64 },
+        "contestTitle": { "type": "string", "maxLength": 150 },
+        "subject": { "type": "string", "enum": ["math", "vietnamese", "english"] },
+        "userId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 100 },
+        "classId": { "type": "string", "maxLength": 64 },
+        "className": { "type": "string", "maxLength": 100 },
+        "score": { "type": "number" },
+        "total": { "type": "number" },
+        "starsEarned": { "type": "number" },
+        "timeSpentSeconds": { "type": "number" },
+        "submittedAt": { "type": "string" }
+      }
+    }
+  },
+  "firestore": {
+    "paths": {
+      "system_settings/auth": {
+        "entity": "SystemAuthSettings",
+        "read": "true",
+        "write": "isAdmin()"
+      },
+      "users/{userId}": {
+        "entity": "User",
+        "read": "isSignedIn()",
+        "write": "isAdmin() || teacherCreatesStudent || selfUpdateNonPrivileged"
+      },
+      "classes/{classId}": {
+        "entity": "Classroom",
+        "read": "isSignedIn()",
+        "write": "isStaff()"
+      },
+      "attempts/{attemptId}": {
+        "entity": "Attempt",
+        "read": "isSignedIn()",
+        "write": "isSignedIn() && request.resource.data.userId == request.auth.uid"
+      },
+      "contests/{contestId}": {
+        "entity": "Contest",
+        "read": "isSignedIn()",
+        "write": "isStaff()"
+      },
+      "contest_submissions/{subId}": {
+        "entity": "ContestSubmission",
+        "read": "isSignedIn()",
+        "write": "isSignedIn() && request.resource.data.userId == request.auth.uid"
+      }
+    }
+  }
+}

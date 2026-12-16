@@ -1,0 +1,2290 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  BarChart3,
+  BookOpen,
+  Calendar,
+  Check,
+  Clock,
+  Copy,
+  ListPlus,
+  Play,
+  Plus,
+  Printer,
+  School,
+  Search,
+  Sparkles,
+  UserCheck,
+  UserMinus,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
+import {
+  addDoc,
+  arrayRemove,
+  arrayUnion,
+  collection,
+  doc,
+  getDocs,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import { createManagedAuthAccount, db } from '../firebase';
+import {
+  Classroom,
+  ContestAssignTarget,
+  ContestExamType,
+  ContestItem,
+  ContestSubmissionRecord,
+  Subject,
+  UserAccount,
+} from '../types';
+import { ALL_ENGLISH_LESSONS, ALL_MATH_LESSONS, ALL_VIETNAMESE_LESSONS } from '../data/curriculum';
+import {
+  DEFAULT_STUDENT_PASSWORD,
+  buildStudentUsername,
+  formatDateVN,
+  formatFirebaseAuthError,
+  getDisplayLoginId,
+  normalizeLoginToEmail,
+  parseDateVNToIso,
+} from '../utils/authHelpers';
+import {
+  EXAM_TYPE_OPTIONS,
+  buildExamQuestionPool,
+  canStudentAccessContest,
+  getAssignTargetSummary,
+  getExamTypeShortLabel,
+  getLessonsForExamScope,
+} from '../utils/contestHelpers';
+
+interface ContestManagerModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  currentUser: UserAccount | null;
+  onOpenTestContest: (contest: ContestItem) => void;
+  onPrintContest?: (contest: ContestItem) => void;
+}
+
+interface CreatedCredentialRow {
+  name: string;
+  dateOfBirth?: string;
+  schoolName: string;
+  className: string;
+  username: string;
+  password: string;
+  status: 'ok' | 'err';
+  errorText?: string;
+}
+
+export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
+  isOpen,
+  onClose,
+  currentUser,
+  onOpenTestContest,
+  onPrintContest,
+}) => {
+  const canManage = currentUser?.role === 'teacher' || currentUser?.role === 'admin';
+  const isAdmin = currentUser?.role === 'admin';
+
+  const [activeTab, setActiveTab] = useState<'classes' | 'students' | 'contests'>(
+    canManage ? 'classes' : 'contests'
+  );
+  const [contests, setContests] = useState<ContestItem[]>([]);
+  const [submissions, setSubmissions] = useState<ContestSubmissionRecord[]>([]);
+  const [classes, setClasses] = useState<Classroom[]>([]);
+  const [students, setStudents] = useState<UserAccount[]>([]);
+
+  // Flexible Contest Builder state
+  const [creatingContest, setCreatingContest] = useState(false);
+  const [contestTitle, setContestTitle] = useState('');
+  const [contestSubject, setContestSubject] = useState<Subject>('math');
+  const [examType, setExamType] = useState<ContestExamType>('lesson_range');
+  const [fromLessonIdx, setFromLessonIdx] = useState<number>(0);
+  const [toLessonIdx, setToLessonIdx] = useState<number>(3);
+  const [selectedTopics, setSelectedTopics] = useState<string[]>([]);
+  const [selectedCustomLessonIds, setSelectedCustomLessonIds] = useState<string[]>([]);
+  const [includeFullYearForFinalHk2, setIncludeFullYearForFinalHk2] = useState(false);
+  const [difficultyFilter, setDifficultyFilter] = useState<'all' | 'basic' | 'advanced'>('all');
+  const [questionCount, setQuestionCount] = useState<number>(12);
+  const [durationMinutes, setDurationMinutes] = useState<number>(20);
+  const [contestEndDate, setContestEndDate] = useState<string>(
+    new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)
+  );
+
+  // Flexible Assignment Target state
+  const [assignTargetType, setAssignTargetType] = useState<ContestAssignTarget>('class');
+  const [targetClassId, setTargetClassId] = useState<string>('');
+  const [groupFilterClassId, setGroupFilterClassId] = useState<string>('all');
+  const [groupStudentSearch, setGroupStudentSearch] = useState<string>('');
+  const [assignedStudentIds, setAssignedStudentIds] = useState<string[]>([]);
+  const [individualStudentId, setIndividualStudentId] = useState<string>('');
+  const [expandedResultsContestId, setExpandedResultsContestId] = useState<string | null>(null);
+
+  // Class creation & roster management state
+  const [creatingClass, setCreatingClass] = useState(false);
+  const [className, setClassName] = useState('');
+  const [classCode, setClassCode] = useState('');
+  const [classSchoolName, setClassSchoolName] = useState(
+    currentUser?.schoolName || 'Tiểu học Lương Thế Vinh'
+  );
+  const [activeClassId, setActiveClassId] = useState<string>('');
+  const [addStudentSearch, setAddStudentSearch] = useState('');
+  const [selectedStudentUidsToAdd, setSelectedStudentUidsToAdd] = useState<string[]>([]);
+  const [assigningBusy, setAssigningBusy] = useState(false);
+
+  // Student account creation state (single vs bulk)
+  const [studentCreateMode, setStudentCreateMode] = useState<'single' | 'bulk'>('single');
+  const [selectedClassForStudent, setSelectedClassForStudent] = useState<string>('');
+  const [studentName, setStudentName] = useState('');
+  const [studentSchool, setStudentSchool] = useState(
+    currentUser?.schoolName || 'Tiểu học Lương Thế Vinh'
+  );
+  const [studentDob, setStudentDob] = useState('');
+  const [studentUsername, setStudentUsername] = useState('');
+  const [studentPassword, setStudentPassword] = useState(DEFAULT_STUDENT_PASSWORD);
+
+  // Bulk student list (each line: "Họ tên" or "Họ tên | dd/mm/yyyy")
+  const [bulkNamesText, setBulkNamesText] = useState('');
+  const [bulkCreating, setBulkCreating] = useState(false);
+  const [createdCredentials, setCreatedCredentials] = useState<CreatedCredentialRow[]>([]);
+  const [copiedTable, setCopiedTable] = useState(false);
+
+  // Student directory filter state
+  const [studentListSearch, setStudentListSearch] = useState('');
+  const [studentListClassFilter, setStudentListClassFilter] = useState<string>('all');
+
+  const [loading, setLoading] = useState(false);
+  const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setActiveTab(canManage ? 'classes' : 'contests');
+    if (currentUser?.schoolName) {
+      setStudentSchool((prev) => prev || currentUser.schoolName);
+      setClassSchoolName((prev) => prev || currentUser.schoolName);
+    }
+    fetchData();
+  }, [isOpen, canManage]);
+
+  const fetchData = async () => {
+    setLoading(true);
+    setNotice(null);
+    try {
+      const [contestSnap, classSnap, usersSnap, subsSnap] = await Promise.all([
+        getDocs(collection(db, 'contests')),
+        getDocs(collection(db, 'classes')),
+        canManage ? getDocs(collection(db, 'users')) : Promise.resolve(null),
+        getDocs(collection(db, 'contest_submissions')),
+      ]);
+
+      const cList: ContestItem[] = [];
+      contestSnap.forEach((d) => cList.push({ id: d.id, ...d.data() } as ContestItem));
+      cList.sort((a, b) => (b.createdAt || b.startDate || '').localeCompare(a.createdAt || a.startDate || ''));
+      setContests(cList);
+
+      const subList: ContestSubmissionRecord[] = [];
+      subsSnap.forEach((d) =>
+        subList.push({ id: d.id, ...(d.data() as Omit<ContestSubmissionRecord, 'id'>) })
+      );
+      subList.sort((a, b) => (b.submittedAt || '').localeCompare(a.submittedAt || ''));
+      setSubmissions(subList);
+
+      const clList: Classroom[] = [];
+      classSnap.forEach((d) => clList.push({ id: d.id, ...d.data() } as Classroom));
+      const scopedClasses = isAdmin
+        ? clList
+        : clList.filter((cl) => !currentUser || cl.teacherId === currentUser.uid);
+      setClasses(scopedClasses);
+      setActiveClassId((prev) => {
+        if (prev && scopedClasses.some((cl) => cl.id === prev)) return prev;
+        return scopedClasses[0]?.id || '';
+      });
+      setTargetClassId((prev) => {
+        if (prev && scopedClasses.some((cl) => cl.id === prev)) return prev;
+        return scopedClasses[0]?.id || '';
+      });
+
+      if (usersSnap) {
+        const stList: UserAccount[] = [];
+        usersSnap.forEach((d) => {
+          const u = { ...(d.data() as UserAccount), uid: d.id };
+          if (u.role === 'student') {
+            stList.push(u);
+          }
+        });
+        stList.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+        setStudents(stList);
+      }
+    } catch (err) {
+      setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const subjectLessons = useMemo(() => {
+    if (contestSubject === 'math') return ALL_MATH_LESSONS;
+    if (contestSubject === 'vietnamese') return ALL_VIETNAMESE_LESSONS;
+    return ALL_ENGLISH_LESSONS;
+  }, [contestSubject]);
+
+  const availableTopics = useMemo(() => {
+    const set = new Set<string>();
+    subjectLessons.forEach((l) => {
+      if (l.topic) set.add(l.topic);
+    });
+    return Array.from(set);
+  }, [subjectLessons]);
+
+  // Keep selected range/topics valid when switching subject
+  useEffect(() => {
+    setFromLessonIdx(0);
+    setToLessonIdx(Math.min(3, Math.max(0, subjectLessons.length - 1)));
+    setSelectedTopics(availableTopics.slice(0, 1));
+    setSelectedCustomLessonIds(subjectLessons.slice(0, 2).map((l) => l.id));
+  }, [contestSubject]);
+
+  const examScopePreview = useMemo(() => {
+    const { matchedLessons, scopeLabel } = getLessonsForExamScope(subjectLessons, examType, {
+      fromIdx: fromLessonIdx,
+      toIdx: toLessonIdx,
+      selectedTopics,
+      selectedLessonIds: selectedCustomLessonIds,
+      includeFullYearForFinalHk2,
+    });
+    const availableCount = matchedLessons.reduce((acc, l) => {
+      const qs =
+        difficultyFilter === 'all'
+          ? l.questions
+          : l.questions.filter((q) => q.level === difficultyFilter);
+      return acc + qs.length;
+    }, 0);
+    return { matchedLessons, scopeLabel, availableCount };
+  }, [
+    subjectLessons,
+    examType,
+    fromLessonIdx,
+    toLessonIdx,
+    selectedTopics,
+    selectedCustomLessonIds,
+    includeFullYearForFinalHk2,
+    difficultyFilter,
+  ]);
+
+  const studentsForGroupPicker = useMemo(() => {
+    const q = groupStudentSearch.trim().toLowerCase();
+    return students.filter((st) => {
+      if (groupFilterClassId !== 'all' && st.classId !== groupFilterClassId) return false;
+      if (!q) return true;
+      const loginId = getDisplayLoginId(st.email, st.username).toLowerCase();
+      return (
+        st.name.toLowerCase().includes(q) ||
+        loginId.includes(q) ||
+        (st.className || '').toLowerCase().includes(q)
+      );
+    });
+  }, [students, groupFilterClassId, groupStudentSearch]);
+
+  const selectedClassForFormObj = useMemo(
+    () => classes.find((cl) => cl.id === selectedClassForStudent) || null,
+    [classes, selectedClassForStudent]
+  );
+
+  const activeClassObj = useMemo(
+    () => classes.find((cl) => cl.id === activeClassId) || null,
+    [classes, activeClassId]
+  );
+
+  // Students belonging to the currently inspected class
+  const activeClassStudents = useMemo(() => {
+    if (!activeClassObj) return [];
+    return students.filter((st) => st.classId === activeClassObj.id);
+  }, [students, activeClassObj]);
+
+  // Students available to be added into the currently inspected class (unassigned first)
+  const availableStudentsForActiveClass = useMemo(() => {
+    if (!activeClassObj) return [];
+    const q = addStudentSearch.trim().toLowerCase();
+    return students
+      .filter((st) => st.classId !== activeClassObj.id)
+      .filter((st) => {
+        if (!q) return true;
+        const loginId = getDisplayLoginId(st.email, st.username).toLowerCase();
+        return (
+          st.name.toLowerCase().includes(q) ||
+          loginId.includes(q) ||
+          (st.schoolName || '').toLowerCase().includes(q) ||
+          (st.className || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const aUnassigned = !a.classId ? 0 : 1;
+        const bUnassigned = !b.classId ? 0 : 1;
+        if (aUnassigned !== bUnassigned) return aUnassigned - bUnassigned;
+        return a.name.localeCompare(b.name, 'vi');
+      });
+  }, [students, activeClassObj, addStudentSearch]);
+
+  // Filtered full student directory in Tab "Tài khoản Học sinh"
+  const filteredStudentDirectory = useMemo(() => {
+    const q = studentListSearch.trim().toLowerCase();
+    return students.filter((st) => {
+      if (studentListClassFilter === 'unassigned' && st.classId) return false;
+      if (
+        studentListClassFilter !== 'all' &&
+        studentListClassFilter !== 'unassigned' &&
+        st.classId !== studentListClassFilter
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      const loginId = getDisplayLoginId(st.email, st.username).toLowerCase();
+      return (
+        st.name.toLowerCase().includes(q) ||
+        loginId.includes(q) ||
+        (st.schoolName || '').toLowerCase().includes(q) ||
+        (st.className || '').toLowerCase().includes(q)
+      );
+    });
+  }, [students, studentListSearch, studentListClassFilter]);
+
+  const handleStudentNameChange = (val: string) => {
+    setStudentName(val);
+    if (val.trim()) {
+      setStudentUsername(buildStudentUsername(selectedClassForFormObj?.classCode || 'hs', val));
+    }
+  };
+
+  const handleSelectClassForStudent = (classId: string) => {
+    setSelectedClassForStudent(classId);
+    const cl = classes.find((item) => item.id === classId);
+    if (cl?.schoolName) {
+      setStudentSchool(cl.schoolName);
+    }
+    if (studentName.trim()) {
+      setStudentUsername(buildStudentUsername(cl?.classCode || 'hs', studentName));
+    }
+  };
+
+  const handleCreateClass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!className.trim() || !classCode.trim() || !currentUser) return;
+    setNotice(null);
+    try {
+      const newClass: Omit<Classroom, 'id'> = {
+        name: className.trim(),
+        schoolName: classSchoolName.trim() || currentUser.schoolName || 'Trường Tiểu học',
+        teacherId: currentUser.uid,
+        teacherName: currentUser.name,
+        classCode: classCode.trim().toUpperCase(),
+        studentIds: [],
+      };
+      const docRef = await addDoc(collection(db, 'classes'), newClass);
+      const created: Classroom = { id: docRef.id, ...newClass };
+      setClasses((prev) => [...prev, created]);
+      setActiveClassId(created.id);
+      setSelectedClassForStudent(created.id);
+      setClassName('');
+      setClassCode('');
+      setCreatingClass(false);
+      setNotice({
+        type: 'ok',
+        text: `Đã tạo lớp "${created.name}" (${created.classCode}) thành công! Thầy/cô có thể thêm học sinh đã có tài khoản vào lớp hoặc tạo tài khoản mới ngay bên dưới.`,
+      });
+    } catch (err) {
+      setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
+    }
+  };
+
+  /**
+   * Assign or remove a student from a classroom, keeping both `users/{uid}` and `classes/{classId}.studentIds` synchronized.
+   */
+  const assignStudentToClass = async (student: UserAccount, targetClass: Classroom | null) => {
+    const prevClassId = student.classId || '';
+    const nextClassId = targetClass ? targetClass.id : '';
+    const nextClassName = targetClass ? targetClass.name : '';
+
+    await updateDoc(doc(db, 'users', student.uid), {
+      classId: nextClassId,
+      className: nextClassName,
+    });
+
+    if (prevClassId && prevClassId !== nextClassId) {
+      await updateDoc(doc(db, 'classes', prevClassId), {
+        studentIds: arrayRemove(student.uid),
+      }).catch(() => {});
+    }
+    if (nextClassId) {
+      await updateDoc(doc(db, 'classes', nextClassId), {
+        studentIds: arrayUnion(student.uid),
+      }).catch(() => {});
+    }
+
+    setStudents((prev) =>
+      prev.map((st) =>
+        st.uid === student.uid ? { ...st, classId: nextClassId, className: nextClassName } : st
+      )
+    );
+    setClasses((prev) =>
+      prev.map((cl) => {
+        let nextIds = Array.isArray(cl.studentIds) ? [...cl.studentIds] : [];
+        if (cl.id === prevClassId && prevClassId !== nextClassId) {
+          nextIds = nextIds.filter((id) => id !== student.uid);
+        }
+        if (cl.id === nextClassId && !nextIds.includes(student.uid)) {
+          nextIds.push(student.uid);
+        }
+        return { ...cl, studentIds: nextIds };
+      })
+    );
+  };
+
+  const handleQuickAddSingleStudentToActiveClass = async (student: UserAccount) => {
+    if (!activeClassObj) return;
+    setAssigningBusy(true);
+    setNotice(null);
+    try {
+      await assignStudentToClass(student, activeClassObj);
+      setSelectedStudentUidsToAdd((prev) => prev.filter((id) => id !== student.uid));
+      setNotice({
+        type: 'ok',
+        text: `Đã thêm học sinh "${student.name}" vào ${activeClassObj.name}.`,
+      });
+    } catch (err) {
+      setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
+    } finally {
+      setAssigningBusy(false);
+    }
+  };
+
+  const handleAddSelectedStudentsToActiveClass = async () => {
+    if (!activeClassObj || selectedStudentUidsToAdd.length === 0) return;
+    setAssigningBusy(true);
+    setNotice(null);
+    let okCount = 0;
+    try {
+      for (const uid of selectedStudentUidsToAdd) {
+        const st = students.find((item) => item.uid === uid);
+        if (!st) continue;
+        await assignStudentToClass(st, activeClassObj);
+        okCount += 1;
+      }
+      setSelectedStudentUidsToAdd([]);
+      setNotice({
+        type: 'ok',
+        text: `Đã thêm thành công ${okCount} học sinh vào ${activeClassObj.name}!`,
+      });
+    } catch (err) {
+      setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
+    } finally {
+      setAssigningBusy(false);
+    }
+  };
+
+  const handleRemoveStudentFromActiveClass = async (student: UserAccount) => {
+    if (!activeClassObj) return;
+    setAssigningBusy(true);
+    setNotice(null);
+    try {
+      await assignStudentToClass(student, null);
+      setNotice({
+        type: 'ok',
+        text: `Đã gỡ học sinh "${student.name}" khỏi ${activeClassObj.name} (tài khoản học sinh vẫn được giữ nguyên).`,
+      });
+    } catch (err) {
+      setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
+    } finally {
+      setAssigningBusy(false);
+    }
+  };
+
+  const handleInlineChangeStudentClass = async (student: UserAccount, nextClassId: string) => {
+    const targetClass = classes.find((cl) => cl.id === nextClassId) || null;
+    setAssigningBusy(true);
+    setNotice(null);
+    try {
+      await assignStudentToClass(student, targetClass);
+      setNotice({
+        type: 'ok',
+        text: targetClass
+          ? `Đã xếp "${student.name}" vào ${targetClass.name}.`
+          : `Đã chuyển "${student.name}" sang trạng thái chưa xếp lớp.`,
+      });
+    } catch (err) {
+      setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
+    } finally {
+      setAssigningBusy(false);
+    }
+  };
+
+  const handleCreateSingleStudent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!studentName.trim() || !studentUsername.trim() || !studentSchool.trim()) return;
+    if (studentPassword.length < 6) {
+      setNotice({ type: 'err', text: 'Mật khẩu học sinh cần tối thiểu 6 ký tự.' });
+      return;
+    }
+
+    setNotice(null);
+    setBulkCreating(true);
+    try {
+      const loginId = studentUsername.trim().toLowerCase();
+      const emailForAuth = normalizeLoginToEmail(loginId);
+
+      const { uid, error } = await createManagedAuthAccount(
+        emailForAuth,
+        studentPassword,
+        studentName.trim()
+      );
+      if (!uid) {
+        setNotice({ type: 'err', text: formatFirebaseAuthError(error) });
+        return;
+      }
+
+      const newStudent: UserAccount = {
+        uid,
+        name: studentName.trim(),
+        email: emailForAuth,
+        username: getDisplayLoginId(emailForAuth),
+        dateOfBirth: studentDob || '',
+        role: 'student',
+        schoolName: studentSchool.trim(),
+        classId: selectedClassForFormObj?.id || '',
+        className: selectedClassForFormObj?.name || '',
+        createdBy: currentUser?.uid,
+        disabled: false,
+        stars: 10,
+        streakDays: 1,
+        createdAt: new Date().toISOString(),
+      };
+
+      await setDoc(doc(db, 'users', uid), newStudent);
+      if (selectedClassForFormObj) {
+        await updateDoc(doc(db, 'classes', selectedClassForFormObj.id), {
+          studentIds: arrayUnion(uid),
+        }).catch(() => {});
+        setClasses((prev) =>
+          prev.map((cl) =>
+            cl.id === selectedClassForFormObj.id
+              ? { ...cl, studentIds: [...(cl.studentIds || []), uid] }
+              : cl
+          )
+        );
+      }
+
+      setStudents((prev) => [newStudent, ...prev]);
+      setCreatedCredentials((prev) => [
+        {
+          name: newStudent.name,
+          dateOfBirth: newStudent.dateOfBirth,
+          schoolName: newStudent.schoolName,
+          className: newStudent.className || 'Chưa xếp lớp',
+          username: newStudent.username || loginId,
+          password: studentPassword,
+          status: 'ok',
+        },
+        ...prev,
+      ]);
+      setStudentName('');
+      setStudentDob('');
+      setStudentUsername('');
+      setNotice({
+        type: 'ok',
+        text: `Đã tạo tài khoản học sinh "${newStudent.name}" (Tên đăng nhập: ${newStudent.username} · Mật khẩu: ${studentPassword}).`,
+      });
+    } catch (err) {
+      setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
+    } finally {
+      setBulkCreating(false);
+    }
+  };
+
+  const handleBulkCreateStudents = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bulkNamesText.trim() || !studentSchool.trim()) return;
+    if (studentPassword.length < 6) {
+      setNotice({ type: 'err', text: 'Mật khẩu mặc định cần tối thiểu 6 ký tự.' });
+      return;
+    }
+
+    const lines = bulkNamesText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    if (lines.length === 0) return;
+
+    setBulkCreating(true);
+    setNotice(null);
+
+    const usedUsernames = new Set<string>(
+      students.map((st) => getDisplayLoginId(st.email, st.username).toLowerCase())
+    );
+    const results: CreatedCredentialRow[] = [];
+    const addedUidsForClass: string[] = [];
+
+    for (const rawLine of lines) {
+      // Support "Họ tên" OR "Họ tên | 15/08/2016"
+      const [rawNamePart, rawDobPart] = rawLine.split('|').map((s) => s.trim());
+      const rawName = rawNamePart || '';
+      if (!rawName) continue;
+      const parsedDob = rawDobPart ? parseDateVNToIso(rawDobPart) : '';
+
+      const classPrefix = selectedClassForFormObj?.classCode || 'hs';
+      let candidate = buildStudentUsername(classPrefix, rawName);
+      let counter = 2;
+      while (usedUsernames.has(candidate)) {
+        candidate = buildStudentUsername(classPrefix, rawName, String(counter));
+        counter += 1;
+      }
+      usedUsernames.add(candidate);
+
+      const emailForAuth = normalizeLoginToEmail(candidate);
+      const { uid, error } = await createManagedAuthAccount(emailForAuth, studentPassword, rawName);
+
+      if (!uid) {
+        results.push({
+          name: rawName,
+          dateOfBirth: parsedDob,
+          schoolName: studentSchool.trim(),
+          className: selectedClassForFormObj?.name || 'Chưa xếp lớp',
+          username: candidate,
+          password: studentPassword,
+          status: 'err',
+          errorText: formatFirebaseAuthError(error),
+        });
+        continue;
+      }
+
+      const newStudent: UserAccount = {
+        uid,
+        name: rawName,
+        email: emailForAuth,
+        username: candidate,
+        dateOfBirth: parsedDob,
+        role: 'student',
+        schoolName: studentSchool.trim(),
+        classId: selectedClassForFormObj?.id || '',
+        className: selectedClassForFormObj?.name || '',
+        createdBy: currentUser?.uid,
+        disabled: false,
+        stars: 10,
+        streakDays: 1,
+        createdAt: new Date().toISOString(),
+      };
+
+      try {
+        await setDoc(doc(db, 'users', uid), newStudent);
+        addedUidsForClass.push(uid);
+        setStudents((prev) => [newStudent, ...prev]);
+        results.push({
+          name: rawName,
+          dateOfBirth: parsedDob,
+          schoolName: studentSchool.trim(),
+          className: selectedClassForFormObj?.name || 'Chưa xếp lớp',
+          username: candidate,
+          password: studentPassword,
+          status: 'ok',
+        });
+      } catch (err) {
+        results.push({
+          name: rawName,
+          dateOfBirth: parsedDob,
+          schoolName: studentSchool.trim(),
+          className: selectedClassForFormObj?.name || 'Chưa xếp lớp',
+          username: candidate,
+          password: studentPassword,
+          status: 'err',
+          errorText: formatFirebaseAuthError(err),
+        });
+      }
+    }
+
+    if (selectedClassForFormObj && addedUidsForClass.length > 0) {
+      await updateDoc(doc(db, 'classes', selectedClassForFormObj.id), {
+        studentIds: arrayUnion(...addedUidsForClass),
+      }).catch(() => {});
+      setClasses((prev) =>
+        prev.map((cl) =>
+          cl.id === selectedClassForFormObj.id
+            ? {
+                ...cl,
+                studentIds: Array.from(new Set([...(cl.studentIds || []), ...addedUidsForClass])),
+              }
+            : cl
+        )
+      );
+    }
+
+    setCreatedCredentials((prev) => [...results, ...prev]);
+    const okCount = results.filter((r) => r.status === 'ok').length;
+    setBulkNamesText('');
+    setBulkCreating(false);
+    setNotice({
+      type: okCount > 0 ? 'ok' : 'err',
+      text: `Đã tạo thành công ${okCount}/${results.length} tài khoản học sinh${
+        selectedClassForFormObj ? ` cho ${selectedClassForFormObj.name}` : ''
+      }. Thầy/cô có thể sao chép bảng bên dưới gửi cho phụ huynh!`,
+    });
+  };
+
+  const handleCopyCredentialsTable = async () => {
+    const okRows = createdCredentials.filter((r) => r.status === 'ok');
+    if (okRows.length === 0) return;
+    const text = [
+      'DANH SÁCH TÀI KHOẢN HỌC TỐT 4',
+      'Họ và tên\tNgày sinh\tTrường\tLớp\tTên đăng nhập\tMật khẩu',
+      ...okRows.map(
+        (r) =>
+          `${r.name}\t${formatDateVN(r.dateOfBirth)}\t${r.schoolName}\t${r.className}\t${r.username}\t${r.password}`
+      ),
+    ].join('\n');
+
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedTable(true);
+      setTimeout(() => setCopiedTable(false), 2500);
+    } catch {
+      // Clipboard blocked in some iframe contexts
+    }
+  };
+
+  const handleCreateContest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!contestTitle.trim() || !currentUser) return;
+    setNotice(null);
+
+    if (examScopePreview.matchedLessons.length === 0) {
+      setNotice({ type: 'err', text: 'Vui lòng chọn ít nhất 1 bài học hoặc chuyên đề để tạo đề thi.' });
+      return;
+    }
+
+    const pickedQuestions = buildExamQuestionPool(
+      examScopePreview.matchedLessons,
+      difficultyFilter,
+      questionCount
+    );
+    if (pickedQuestions.length === 0) {
+      setNotice({
+        type: 'err',
+        text: 'Không tìm thấy câu hỏi phù hợp mức độ đã chọn trong phạm vi này. Thầy/cô hãy chọn "Kết hợp Cơ bản & Nâng cao" hoặc mở rộng phạm vi bài học.',
+      });
+      return;
+    }
+
+    // Resolve flexible assignment target
+    let resolvedClassId = 'all';
+    let resolvedClassName = 'Toàn trường (Mọi lớp)';
+    let resolvedStudentIds: string[] = [];
+    let resolvedStudentNames: string[] = [];
+
+    if (assignTargetType === 'class') {
+      const targetClass = classes.find((cl) => cl.id === targetClassId);
+      if (!targetClass) {
+        setNotice({ type: 'err', text: 'Vui lòng chọn lớp học cần giao kỳ thi (hoặc chọn Toàn trường).' });
+        return;
+      }
+      resolvedClassId = targetClass.id;
+      resolvedClassName = targetClass.name;
+    } else if (assignTargetType === 'student_group') {
+      if (assignedStudentIds.length === 0) {
+        setNotice({ type: 'err', text: 'Vui lòng tích chọn ít nhất 1 học sinh trong nhóm cần giao bài.' });
+        return;
+      }
+      const chosen = students.filter((st) => assignedStudentIds.includes(st.uid));
+      resolvedClassId = 'group';
+      resolvedClassName = `Nhóm ${chosen.length} học sinh`;
+      resolvedStudentIds = chosen.map((s) => s.uid);
+      resolvedStudentNames = chosen.map((s) => s.name);
+    } else if (assignTargetType === 'individual') {
+      const chosen = students.find((st) => st.uid === individualStudentId);
+      if (!chosen) {
+        setNotice({ type: 'err', text: 'Vui lòng chọn đích danh 1 học sinh để giao bài riêng.' });
+        return;
+      }
+      resolvedClassId = 'individual';
+      resolvedClassName = `Riêng em ${chosen.name}`;
+      resolvedStudentIds = [chosen.uid];
+      resolvedStudentNames = [chosen.name];
+    }
+
+    try {
+      const newContest: Omit<ContestItem, 'id'> = {
+        title: contestTitle.trim(),
+        subject: contestSubject,
+        examType,
+        scopeLabel: examScopePreview.scopeLabel,
+        difficultyFilter,
+        durationMinutes,
+        teacherId: currentUser.uid,
+        teacherName: currentUser.name,
+        assignTargetType,
+        classId: resolvedClassId,
+        className: resolvedClassName,
+        assignedStudentIds: resolvedStudentIds,
+        assignedStudentNames: resolvedStudentNames,
+        startDate: new Date().toISOString().slice(0, 10),
+        endDate: contestEndDate || new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+        questions: pickedQuestions,
+        participantsCount: 0,
+        createdAt: new Date().toISOString(),
+      };
+
+      const docRef = await addDoc(collection(db, 'contests'), newContest);
+      const created: ContestItem = { id: docRef.id, ...newContest };
+      setContests((prev) => [created, ...prev]);
+      setContestTitle('');
+      setAssignedStudentIds([]);
+      setIndividualStudentId('');
+      setCreatingContest(false);
+      setNotice({
+        type: 'ok',
+        text: `Đã phát đề "${created.title}" (${pickedQuestions.length} câu · ${durationMinutes} phút) tới ${getAssignTargetSummary(created)}!`,
+      });
+    } catch (err) {
+      setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
+    }
+  };
+
+  // Strict authorization scoping for students (class, group, individual, or all)
+  const filteredContests = contests.filter((c) => canStudentAccessContest(c, currentUser));
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="no-print fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+      <div className="bg-white border border-slate-200 rounded-3xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+        {/* Header */}
+        <div className="bg-sky-700 px-6 py-5 text-white flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-white/20 flex items-center justify-center">
+              <School className="w-6 h-6 text-white" />
+            </div>
+            <div>
+              <h2 className="text-lg font-bold">
+                {canManage
+                  ? 'Quản Lý Lớp Học, Tài Khoản Học Sinh & Kỳ Thi'
+                  : 'Kỳ Thi & Bài Tập Theo Lớp'}
+              </h2>
+              <p className="text-xs text-sky-100">
+                {canManage
+                  ? 'Tạo tài khoản học sinh đầy đủ hồ sơ, tạo lớp học, thêm học sinh vào lớp và giao kỳ thi'
+                  : currentUser?.className
+                    ? `Kỳ thi dành cho học sinh ${currentUser.className}`
+                    : 'Danh sách kỳ thi lớp đang mở'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 text-white/80 hover:text-white rounded-lg hover:bg-white/10 cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Sub-tabs */}
+        <div className="flex flex-wrap items-center gap-2 px-6 py-3 bg-slate-50 border-b border-slate-200">
+          {canManage && (
+            <>
+              <button
+                type="button"
+                onClick={() => setActiveTab('classes')}
+                className={`px-4 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 ${
+                  activeTab === 'classes'
+                    ? 'bg-white text-sky-700 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <School className="w-4 h-4" />
+                <span>Lớp học &amp; Xếp HS vào lớp ({classes.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('students')}
+                className={`px-4 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 ${
+                  activeTab === 'students'
+                    ? 'bg-white text-sky-700 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <UserPlus className="w-4 h-4" />
+                <span>Tạo &amp; Quản lý Tài khoản HS ({students.length})</span>
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => setActiveTab('contests')}
+            className={`px-4 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 ${
+              activeTab === 'contests'
+                ? 'bg-white text-sky-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Clock className="w-4 h-4" />
+            <span>Kỳ thi &amp; Bài tập lớp ({filteredContests.length})</span>
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          {notice && (
+            <div
+              className={`p-3.5 rounded-xl text-xs font-medium ${
+                notice.type === 'ok'
+                  ? 'bg-emerald-50 border border-emerald-200 text-emerald-900'
+                  : 'bg-rose-50 border border-rose-200 text-rose-700'
+              }`}
+            >
+              {notice.text}
+            </div>
+          )}
+
+          {/* TAB 1: CLASSES & ADD STUDENTS INTO CLASS */}
+          {activeTab === 'classes' && canManage && (
+            <div className="space-y-6">
+              {/* Create Class Section */}
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">1. Tạo lớp học mới</h3>
+                    <p className="text-xs text-slate-500">
+                      Tạo lớp trước rồi bấm chọn lớp để thêm các tài khoản học sinh vào lớp đó.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('students')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-sky-800 bg-sky-100 hover:bg-sky-200 rounded-xl cursor-pointer"
+                    >
+                      <UserPlus className="w-4 h-4" />
+                      <span>Tạo tài khoản HS mới</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCreatingClass(!creatingClass)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-xl cursor-pointer"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>{creatingClass ? 'Đóng form' : 'Tạo lớp mới'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {creatingClass && (
+                  <form onSubmit={handleCreateClass} className="space-y-3 pt-2 border-t border-slate-200">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Tên lớp học <span className="text-rose-500">*</span>
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={className}
+                          onChange={(e) => setClassName(e.target.value)}
+                          placeholder="VD: Lớp 4A1"
+                          className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Mã lớp ngắn <span className="text-rose-500">*</span>
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={classCode}
+                          onChange={(e) => setClassCode(e.target.value)}
+                          placeholder="VD: 4A1"
+                          className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none uppercase"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Trường học
+                        </label>
+                        <input
+                          type="text"
+                          value={classSchoolName}
+                          onChange={(e) => setClassSchoolName(e.target.value)}
+                          placeholder="VD: Tiểu học Lương Thế Vinh"
+                          className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        className="px-5 py-2 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-xl cursor-pointer"
+                      >
+                        Lưu lớp học
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+
+              {/* Class Cards */}
+              <div className="space-y-3">
+                <h4 className="text-sm font-bold text-slate-900">
+                  2. Chọn lớp học để xem danh sách &amp; thêm học sinh ({classes.length} lớp)
+                </h4>
+                {loading ? (
+                  <p className="text-sm text-slate-500 py-4 text-center">Đang tải danh sách lớp...</p>
+                ) : classes.length === 0 ? (
+                  <div className="p-6 text-center bg-slate-50 border border-dashed border-slate-300 rounded-2xl space-y-2">
+                    <p className="text-sm font-semibold text-slate-700">Chưa có lớp học nào.</p>
+                    <p className="text-xs text-slate-500">
+                      Thầy/cô bấm nút <strong>"Tạo lớp mới"</strong> ở trên để bắt đầu quản lý lớp và thêm học sinh.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {classes.map((cl) => {
+                      const classCount = students.filter((st) => st.classId === cl.id).length;
+                      const isSelected = cl.id === activeClassId;
+                      return (
+                        <button
+                          key={cl.id}
+                          type="button"
+                          onClick={() => {
+                            setActiveClassId(cl.id);
+                            setSelectedStudentUidsToAdd([]);
+                          }}
+                          className={`text-left p-4 rounded-2xl border transition-all cursor-pointer space-y-2 ${
+                            isSelected
+                              ? 'bg-sky-50 border-sky-500 ring-2 ring-sky-200'
+                              : 'bg-white border-slate-200 hover:border-sky-300'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <h5 className="font-bold text-slate-900 text-base truncate">{cl.name}</h5>
+                            <span className="px-2 py-0.5 rounded text-xs font-bold bg-sky-100 text-sky-800 shrink-0">
+                              {cl.classCode}
+                            </span>
+                          </div>
+                          {cl.schoolName && (
+                            <p className="text-[11px] text-slate-500 truncate">{cl.schoolName}</p>
+                          )}
+                          <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
+                            <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
+                              <Users className="w-3.5 h-3.5 text-sky-600" />
+                              {classCount} học sinh
+                            </span>
+                            <span className="text-[11px] font-bold text-sky-700">
+                              {isSelected ? 'Đang chọn ✓' : 'Chọn lớp →'}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Active Class Roster + Add Existing Students Into This Class */}
+              {activeClassObj && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 pt-2 border-t border-slate-200">
+                  {/* Left: Current Students in Active Class */}
+                  <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-sm font-bold text-slate-900">
+                          Học sinh đang ở trong {activeClassObj.name} ({activeClassStudents.length})
+                        </h4>
+                        <p className="text-[11px] text-slate-500">
+                          Các em sẽ nhìn thấy kỳ thi được giao cho {activeClassObj.name}.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedClassForStudent(activeClassObj.id);
+                          if (activeClassObj.schoolName) {
+                            setStudentSchool(activeClassObj.schoolName);
+                          }
+                          setActiveTab('students');
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" />
+                        <span>Tạo HS mới vào lớp này</span>
+                      </button>
+                    </div>
+
+                    {activeClassStudents.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                        Chưa có học sinh nào trong {activeClassObj.name}. Hãy chọn học sinh ở cột bên phải để thêm vào lớp!
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto pr-1">
+                        {activeClassStudents.map((st) => (
+                          <div key={st.uid} className="py-2.5 flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-slate-900 truncate">{st.name}</p>
+                              <p className="text-[11px] text-slate-500 truncate">
+                                <span className="font-mono text-sky-700 font-semibold">
+                                  {getDisplayLoginId(st.email, st.username)}
+                                </span>
+                                {st.dateOfBirth ? ` · NS: ${formatDateVN(st.dateOfBirth)}` : ''}
+                              </p>
+                              <p className="text-[11px] text-slate-400 truncate">{st.schoolName}</p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={assigningBusy}
+                              onClick={() => handleRemoveStudentFromActiveClass(st)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-lg cursor-pointer shrink-0 disabled:opacity-50"
+                              title="Gỡ học sinh khỏi lớp này"
+                            >
+                              <UserMinus className="w-3.5 h-3.5" />
+                              <span>Gỡ</span>
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Right: Add Existing Student Accounts Into Active Class */}
+                  <div className="bg-sky-50/60 border border-sky-200 rounded-2xl p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-sm font-bold text-sky-950">
+                          Thêm tài khoản Học sinh vào {activeClassObj.name}
+                        </h4>
+                        <p className="text-[11px] text-sky-800/80">
+                          Tích chọn nhiều học sinh hoặc bấm "+ Thêm" để xếp ngay vào lớp.
+                        </p>
+                      </div>
+                      {selectedStudentUidsToAdd.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={assigningBusy}
+                          onClick={handleAddSelectedStudentsToActiveClass}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg cursor-pointer disabled:opacity-50 shadow-xs"
+                        >
+                          <UserCheck className="w-3.5 h-3.5" />
+                          <span>Thêm {selectedStudentUidsToAdd.length} em vào lớp</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                      <input
+                        type="text"
+                        value={addStudentSearch}
+                        onChange={(e) => setAddStudentSearch(e.target.value)}
+                        placeholder="Tìm theo họ tên, tên đăng nhập hoặc trường..."
+                        className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                      />
+                    </div>
+
+                    {availableStudentsForActiveClass.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-slate-500 bg-white rounded-xl border border-slate-200 space-y-2">
+                        <p>Không còn tài khoản học sinh nào ngoài {activeClassObj.name}.</p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedClassForStudent(activeClassObj.id);
+                            setActiveTab('students');
+                          }}
+                          className="px-3 py-1.5 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-lg cursor-pointer"
+                        >
+                          + Sang tab Tạo tài khoản Học sinh
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-sky-100 bg-white border border-sky-100 rounded-xl max-h-72 overflow-y-auto px-3">
+                        {availableStudentsForActiveClass.map((st) => {
+                          const checked = selectedStudentUidsToAdd.includes(st.uid);
+                          return (
+                            <div key={st.uid} className="py-2.5 flex items-center justify-between gap-2">
+                              <label className="flex items-start gap-2.5 min-w-0 cursor-pointer flex-1">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    if (e.target.checked) {
+                                      setSelectedStudentUidsToAdd((prev) => [...prev, st.uid]);
+                                    } else {
+                                      setSelectedStudentUidsToAdd((prev) =>
+                                        prev.filter((id) => id !== st.uid)
+                                      );
+                                    }
+                                  }}
+                                  className="mt-1 rounded border-slate-300 text-sky-600 cursor-pointer"
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="text-xs font-bold text-slate-900 truncate">
+                                      {st.name}
+                                    </span>
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                        st.className
+                                          ? 'bg-amber-100 text-amber-800'
+                                          : 'bg-slate-100 text-slate-600'
+                                      }`}
+                                    >
+                                      {st.className ? `Đang ở ${st.className}` : 'Chưa xếp lớp'}
+                                    </span>
+                                  </div>
+                                  <p className="text-[11px] text-slate-500 truncate">
+                                    <span className="font-mono text-sky-700">
+                                      {getDisplayLoginId(st.email, st.username)}
+                                    </span>
+                                    {st.dateOfBirth ? ` · ${formatDateVN(st.dateOfBirth)}` : ''}
+                                  </p>
+                                </div>
+                              </label>
+                              <button
+                                type="button"
+                                disabled={assigningBusy}
+                                onClick={() => handleQuickAddSingleStudentToActiveClass(st)}
+                                className="px-2.5 py-1.5 text-[11px] font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-lg cursor-pointer shrink-0 disabled:opacity-50"
+                              >
+                                + Thêm
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 2: CREATE & MANAGE STUDENT ACCOUNTS */}
+          {activeTab === 'students' && canManage && (
+            <div className="space-y-6">
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                      <UserPlus className="w-4 h-4 text-sky-600" />
+                      <span>Tạo tài khoản cho Học sinh</span>
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Mật khẩu mặc định là <strong className="font-mono text-slate-800">{DEFAULT_STUDENT_PASSWORD}</strong> (có thể sửa). Có thể chọn lớp ngay hoặc xếp lớp sau.
+                    </p>
+                  </div>
+                  <div className="inline-flex p-1 bg-slate-200/70 rounded-xl">
+                    <button
+                      type="button"
+                      onClick={() => setStudentCreateMode('single')}
+                      className={`px-3 py-1.5 text-xs font-bold rounded-lg cursor-pointer ${
+                        studentCreateMode === 'single'
+                          ? 'bg-white text-sky-700 shadow-xs'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      Tạo từng học sinh
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStudentCreateMode('bulk')}
+                      className={`px-3 py-1.5 text-xs font-bold rounded-lg cursor-pointer flex items-center gap-1 ${
+                        studentCreateMode === 'bulk'
+                          ? 'bg-white text-sky-700 shadow-xs'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      <ListPlus className="w-3.5 h-3.5" />
+                      <span>Tạo nhanh nhiều HS</span>
+                    </button>
+                  </div>
+                </div>
+
+                {studentCreateMode === 'single' ? (
+                  <form onSubmit={handleCreateSingleStudent} className="space-y-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Họ và tên học sinh <span className="text-rose-500">*</span>
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={studentName}
+                          onChange={(e) => handleStudentNameChange(e.target.value)}
+                          placeholder="VD: Nguyễn Minh Quân"
+                          className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Học sinh trường <span className="text-rose-500">*</span>
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={studentSchool}
+                          onChange={(e) => setStudentSchool(e.target.value)}
+                          placeholder="VD: Tiểu học Lương Thế Vinh"
+                          className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Lớp học
+                        </label>
+                        <select
+                          value={selectedClassForStudent}
+                          onChange={(e) => handleSelectClassForStudent(e.target.value)}
+                          className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                        >
+                          <option value="">-- Chưa xếp lớp (thêm vào lớp sau) --</option>
+                          {classes.map((cl) => (
+                            <option key={cl.id} value={cl.id}>
+                              {cl.name} ({cl.classCode})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Ngày tháng năm sinh
+                        </label>
+                        <div className="relative">
+                          <Calendar className="w-4 h-4 text-slate-400 absolute left-3 top-2.5 pointer-events-none" />
+                          <input
+                            type="date"
+                            value={studentDob}
+                            onChange={(e) => setStudentDob(e.target.value)}
+                            className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Tên đăng nhập <span className="text-rose-500">*</span>
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={studentUsername}
+                          onChange={(e) => setStudentUsername(e.target.value)}
+                          placeholder="VD: 4a1.minhquan"
+                          className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none font-mono"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Mật khẩu (mặc định {DEFAULT_STUDENT_PASSWORD}) <span className="text-rose-500">*</span>
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          minLength={6}
+                          value={studentPassword}
+                          onChange={(e) => setStudentPassword(e.target.value)}
+                          className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none font-mono"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <p className="text-[11px] text-slate-500">
+                        Học sinh chỉ cần gõ <strong>Tên đăng nhập</strong> và <strong>Mật khẩu</strong> trên màn hình đăng nhập (không cần gõ @gmail.com).
+                      </p>
+                      <button
+                        type="submit"
+                        disabled={bulkCreating}
+                        className="px-5 py-2.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl cursor-pointer disabled:opacity-50 shadow-xs"
+                      >
+                        {bulkCreating ? 'Đang tạo tài khoản...' : 'Tạo Tài Khoản Học Sinh'}
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <form onSubmit={handleBulkCreateStudents} className="space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Học sinh trường <span className="text-rose-500">*</span>
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={studentSchool}
+                          onChange={(e) => setStudentSchool(e.target.value)}
+                          placeholder="Tiểu học Lương Thế Vinh"
+                          className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Xếp vào lớp học
+                        </label>
+                        <select
+                          value={selectedClassForStudent}
+                          onChange={(e) => handleSelectClassForStudent(e.target.value)}
+                          className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                        >
+                          <option value="">-- Chưa xếp lớp (xếp lớp sau) --</option>
+                          {classes.map((cl) => (
+                            <option key={cl.id} value={cl.id}>
+                              {cl.name} ({cl.classCode})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Mật khẩu mặc định chung
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          minLength={6}
+                          value={studentPassword}
+                          onChange={(e) => setStudentPassword(e.target.value)}
+                          placeholder={DEFAULT_STUDENT_PASSWORD}
+                          className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none font-mono"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Dán danh sách học sinh (mỗi dòng: <code>Họ và tên</code> hoặc <code>Họ và tên | dd/mm/yyyy</code>)
+                      </label>
+                      <textarea
+                        rows={4}
+                        required
+                        value={bulkNamesText}
+                        onChange={(e) => setBulkNamesText(e.target.value)}
+                        placeholder={
+                          'Nguyễn Minh Quân | 15/08/2016\nTrần Gia Hân | 22/11/2016\nLê Hoàng Nam\nPhạm Bảo Ngọc | 04/03/2016'
+                        }
+                        className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                      />
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Hệ thống tự sinh tên đăng nhập ngắn không trùng lặp và đặt mật khẩu mặc định <code className="font-bold">{studentPassword}</code>.
+                      </p>
+                    </div>
+
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={bulkCreating}
+                        className="px-5 py-2.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl cursor-pointer disabled:opacity-50 shadow-xs"
+                      >
+                        {bulkCreating ? 'Đang khởi tạo danh sách...' : 'Tạo Nhanh Danh Sách Học Sinh'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {/* Newly Created Credentials Table */}
+                {createdCredentials.length > 0 && (
+                  <div className="bg-white border border-emerald-200 rounded-2xl p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h5 className="text-xs font-bold text-emerald-900">
+                        Bảng tài khoản vừa cấp ({createdCredentials.length} dòng)
+                      </h5>
+                      <button
+                        type="button"
+                        onClick={handleCopyCredentialsTable}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-lg cursor-pointer"
+                      >
+                        {copiedTable ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedTable ? 'Đã sao chép bảng!' : 'Sao chép gửi Zalo / Excel'}</span>
+                      </button>
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs text-left border-collapse">
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                            <th className="py-2 px-2.5">Họ và tên</th>
+                            <th className="py-2 px-2.5">Ngày sinh</th>
+                            <th className="py-2 px-2.5">Trường</th>
+                            <th className="py-2 px-2.5">Lớp</th>
+                            <th className="py-2 px-2.5">Tên đăng nhập</th>
+                            <th className="py-2 px-2.5">Mật khẩu</th>
+                            <th className="py-2 px-2.5">Trạng thái</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {createdCredentials.map((row, idx) => (
+                            <tr key={`${row.username}-${idx}`}>
+                              <td className="py-2 px-2.5 font-semibold text-slate-900">{row.name}</td>
+                              <td className="py-2 px-2.5 text-slate-600">{formatDateVN(row.dateOfBirth)}</td>
+                              <td className="py-2 px-2.5 text-slate-600">{row.schoolName}</td>
+                              <td className="py-2 px-2.5 text-slate-600">{row.className}</td>
+                              <td className="py-2 px-2.5 font-mono font-bold text-sky-700">{row.username}</td>
+                              <td className="py-2 px-2.5 font-mono text-slate-800">{row.password}</td>
+                              <td className="py-2 px-2.5">
+                                {row.status === 'ok' ? (
+                                  <span className="text-emerald-700 font-semibold">✓ Thành công</span>
+                                ) : (
+                                  <span className="text-rose-600">{row.errorText || 'Lỗi'}</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Full Student Directory with Inline Class Assignment */}
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-sm font-bold text-slate-900">
+                    Danh sách toàn bộ tài khoản Học sinh ({filteredStudentDirectory.length})
+                  </h4>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                      <input
+                        type="text"
+                        value={studentListSearch}
+                        onChange={(e) => setStudentListSearch(e.target.value)}
+                        placeholder="Tìm học sinh..."
+                        className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none w-48"
+                      />
+                    </div>
+                    <select
+                      value={studentListClassFilter}
+                      onChange={(e) => setStudentListClassFilter(e.target.value)}
+                      className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                    >
+                      <option value="all">Tất cả các lớp</option>
+                      <option value="unassigned">Chưa xếp lớp</option>
+                      {classes.map((cl) => (
+                        <option key={cl.id} value={cl.id}>
+                          {cl.name} ({cl.classCode})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {filteredStudentDirectory.length === 0 ? (
+                  <p className="text-sm text-slate-500 py-6 text-center bg-slate-50 rounded-2xl border border-slate-200">
+                    Chưa có học sinh nào khớp bộ lọc hiện tại.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+                    <table className="w-full text-xs text-left border-collapse">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                          <th className="py-2.5 px-3">Họ và tên</th>
+                          <th className="py-2.5 px-3">Ngày sinh</th>
+                          <th className="py-2.5 px-3">Trường học</th>
+                          <th className="py-2.5 px-3">Tên đăng nhập</th>
+                          <th className="py-2.5 px-3">Xếp vào lớp</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 bg-white">
+                        {filteredStudentDirectory.map((st) => (
+                          <tr key={st.uid} className="hover:bg-slate-50/70">
+                            <td className="py-2.5 px-3 font-bold text-slate-900">{st.name}</td>
+                            <td className="py-2.5 px-3 text-slate-600">
+                              {formatDateVN(st.dateOfBirth)}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-600">{st.schoolName || '—'}</td>
+                            <td className="py-2.5 px-3 font-mono font-semibold text-sky-700">
+                              {getDisplayLoginId(st.email, st.username)}
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <select
+                                value={st.classId || ''}
+                                disabled={assigningBusy}
+                                onChange={(e) => handleInlineChangeStudentClass(st, e.target.value)}
+                                className="px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-lg focus:border-sky-600 focus:outline-none disabled:opacity-50"
+                              >
+                                <option value="">Chưa xếp lớp</option>
+                                {classes.map((cl) => (
+                                  <option key={cl.id} value={cl.id}>
+                                    {cl.name} ({cl.classCode})
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: FLEXIBLE CONTEST BUILDER & EXAM LIST */}
+          {activeTab === 'contests' && (
+            <div className="space-y-6">
+              {canManage && (
+                <div className="bg-sky-50/80 border border-sky-200 rounded-2xl p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-sky-950 flex items-center gap-1.5">
+                        <Sparkles className="w-4 h-4 text-sky-600" />
+                        <span>Tạo Kỳ Thi &amp; Giao Bài Linh Hoạt</span>
+                      </h3>
+                      <p className="text-xs text-sky-800/80">
+                        Tạo đề theo chuyên đề, từ bài đến bài, giữa kỳ, cuối kỳ và giao cho cả lớp, nhóm học sinh hoặc từng em riêng lẻ.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCreatingContest(!creatingContest)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-xl cursor-pointer shadow-xs"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>{creatingContest ? 'Đóng form tạo đề' : 'Tạo kỳ thi mới'}</span>
+                    </button>
+                  </div>
+
+                  {creatingContest && (
+                    <form onSubmit={handleCreateContest} className="space-y-5 pt-3 border-t border-sky-200">
+                      {/* Step 1: Subject & Title */}
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 mb-1">
+                            1. Môn học
+                          </label>
+                          <select
+                            value={contestSubject}
+                            onChange={(e) => setContestSubject(e.target.value as Subject)}
+                            className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                          >
+                            <option value="math">Toán lớp 4</option>
+                            <option value="vietnamese">Tiếng Việt 4</option>
+                            <option value="english">Tiếng Anh 4</option>
+                          </select>
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-bold text-slate-700 mb-1">
+                            Tên kỳ thi / Đề kiểm tra <span className="text-rose-500">*</span>
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={contestTitle}
+                            onChange={(e) => setContestTitle(e.target.value)}
+                            placeholder="VD: Kiểm tra Giữa HK1 Toán 4 · Hoặc: Ôn tập Phân số nhóm bồi dưỡng"
+                            className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Step 2: Flexible Exam Type Selector */}
+                      <div className="space-y-2">
+                        <label className="block text-xs font-bold text-slate-700">
+                          2. Chọn hình thức &amp; phạm vi kiến thức
+                        </label>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          {EXAM_TYPE_OPTIONS.map((opt) => {
+                            const active = examType === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => setExamType(opt.id)}
+                                className={`text-left p-2.5 rounded-xl border text-xs transition-all cursor-pointer ${
+                                  active
+                                    ? 'bg-sky-600 text-white border-sky-700 shadow-xs'
+                                    : 'bg-white text-slate-700 border-slate-200 hover:border-sky-400'
+                                }`}
+                              >
+                                <div className="font-bold">{opt.label}</div>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {/* Scope-specific controls */}
+                        <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-3">
+                          {examType === 'lesson_range' && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div>
+                                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                  Từ bài học:
+                                </label>
+                                <select
+                                  value={fromLessonIdx}
+                                  onChange={(e) => {
+                                    const nextFrom = Number(e.target.value);
+                                    setFromLessonIdx(nextFrom);
+                                    if (nextFrom > toLessonIdx) setToLessonIdx(nextFrom);
+                                  }}
+                                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                                >
+                                  {subjectLessons.map((l, idx) => (
+                                    <option key={l.id} value={idx}>
+                                      Tuần {l.weekEnd ? `${l.week}–${l.weekEnd}` : l.week} · {l.title}
+                                      {l.periods ? ` (${l.periods} tiết)` : ''}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                  Đến bài học:
+                                </label>
+                                <select
+                                  value={toLessonIdx}
+                                  onChange={(e) => {
+                                    const nextTo = Number(e.target.value);
+                                    setToLessonIdx(nextTo);
+                                    if (nextTo < fromLessonIdx) setFromLessonIdx(nextTo);
+                                  }}
+                                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                                >
+                                  {subjectLessons.map((l, idx) => (
+                                    <option key={l.id} value={idx}>
+                                      Tuần {l.weekEnd ? `${l.week}–${l.weekEnd}` : l.week} · {l.title}
+                                      {l.periods ? ` (${l.periods} tiết)` : ''}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            </div>
+                          )}
+
+                          {examType === 'topic' && (
+                            <div className="space-y-2">
+                              <p className="text-xs font-semibold text-slate-700">
+                                Chọn 1 hoặc nhiều chuyên đề ({selectedTopics.length} đang chọn):
+                              </p>
+                              <div className="flex flex-wrap gap-2">
+                                {availableTopics.map((topic) => {
+                                  const picked = selectedTopics.includes(topic);
+                                  return (
+                                    <button
+                                      key={topic}
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedTopics((prev) =>
+                                          picked ? prev.filter((t) => t !== topic) : [...prev, topic]
+                                        );
+                                      }}
+                                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold border cursor-pointer transition-all ${
+                                        picked
+                                          ? 'bg-emerald-600 text-white border-emerald-700'
+                                          : 'bg-slate-50 text-slate-700 border-slate-300 hover:border-sky-400'
+                                      }`}
+                                    >
+                                      {picked ? '✓ ' : '+ '}
+                                      {topic}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {examType === 'custom_lessons' && (
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between">
+                                <p className="text-xs font-semibold text-slate-700">
+                                  Tích chọn các bài học muốn ghép vào đề ({selectedCustomLessonIds.length} bài):
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedCustomLessonIds([])}
+                                  className="text-[11px] font-semibold text-rose-600 hover:underline cursor-pointer"
+                                >
+                                  Bỏ chọn tất cả
+                                </button>
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-1">
+                                {subjectLessons.map((l) => {
+                                  const checked = selectedCustomLessonIds.includes(l.id);
+                                  return (
+                                    <label
+                                      key={l.id}
+                                      className={`flex items-center gap-2 p-2 rounded-lg border text-xs cursor-pointer ${
+                                        checked
+                                          ? 'bg-sky-50 border-sky-300 text-sky-900 font-semibold'
+                                          : 'bg-white border-slate-200 text-slate-700'
+                                      }`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={(e) => {
+                                          if (e.target.checked) {
+                                            setSelectedCustomLessonIds((prev) => [...prev, l.id]);
+                                          } else {
+                                            setSelectedCustomLessonIds((prev) =>
+                                              prev.filter((id) => id !== l.id)
+                                            );
+                                          }
+                                        }}
+                                        className="rounded border-slate-300 text-sky-600"
+                                      />
+                                      <span className="truncate">
+                                        T{l.weekEnd ? `${l.week}–${l.weekEnd}` : l.week}: {l.title}
+                                        {l.periods ? ` (${l.periods} tiết)` : ''}
+                                      </span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {(examType === 'midterm_hk1' ||
+                            examType === 'final_hk1' ||
+                            examType === 'midterm_hk2' ||
+                            examType === 'final_hk2') && (
+                            <div className="space-y-2 text-xs text-slate-700">
+                              <p className="font-semibold text-sky-900 flex items-center gap-1.5">
+                                <BookOpen className="w-4 h-4 text-sky-600" />
+                                <span>{examScopePreview.scopeLabel}</span>
+                              </p>
+                              {examType === 'final_hk2' && (
+                                <label className="inline-flex items-center gap-2 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={includeFullYearForFinalHk2}
+                                    onChange={(e) => setIncludeFullYearForFinalHk2(e.target.checked)}
+                                    className="rounded border-slate-300 text-sky-600"
+                                  />
+                                  <span>Tổng hợp kiến thức Cả năm học (bao gồm cả Học kì 1 + Học kì 2)</span>
+                                </label>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Live bank summary */}
+                          <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="text-slate-600">
+                              Phạm vi: <strong className="text-slate-900">{examScopePreview.scopeLabel}</strong>
+                            </span>
+                            <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 font-bold border border-emerald-200">
+                              {examScopePreview.matchedLessons.length} bài học · {examScopePreview.availableCount} câu hỏi khả dụng
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Step 3: Exam Config (Count, Difficulty, Duration, Due Date) */}
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 mb-1">
+                            Số câu hỏi
+                          </label>
+                          <select
+                            value={questionCount}
+                            onChange={(e) => setQuestionCount(Number(e.target.value))}
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none"
+                          >
+                            {[5, 8, 10, 12, 15, 20, 25, 30].map((n) => (
+                              <option key={n} value={n}>
+                                {n} câu hỏi
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 mb-1">
+                            Mức độ kiến thức
+                          </label>
+                          <select
+                            value={difficultyFilter}
+                            onChange={(e) =>
+                              setDifficultyFilter(e.target.value as 'all' | 'basic' | 'advanced')
+                            }
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none"
+                          >
+                            <option value="all">Kết hợp Cơ bản &amp; Nâng cao</option>
+                            <option value="basic">Chỉ Cơ bản (Ôn tập / Phụ đạo)</option>
+                            <option value="advanced">Chỉ Nâng cao (Bồi dưỡng HSG)</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 mb-1">
+                            Thời gian làm bài
+                          </label>
+                          <select
+                            value={durationMinutes}
+                            onChange={(e) => setDurationMinutes(Number(e.target.value))}
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none"
+                          >
+                            {[10, 15, 20, 30, 40, 45].map((m) => (
+                              <option key={m} value={m}>
+                                {m} phút
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 mb-1">
+                            Hạn nộp bài
+                          </label>
+                          <input
+                            type="date"
+                            value={contestEndDate}
+                            onChange={(e) => setContestEndDate(e.target.value)}
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Step 4: Flexible Assignment Target (Class / Student Group / Individual / All) */}
+                      <div className="space-y-2.5">
+                        <label className="block text-xs font-bold text-slate-700">
+                          3. Đối tượng giao bài (Linh hoạt theo lớp, nhóm HS hoặc từng em)
+                        </label>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          {(
+                            [
+                              { id: 'class', label: '🏫 Giao cả lớp' },
+                              { id: 'student_group', label: '👥 Nhóm học sinh' },
+                              { id: 'individual', label: '👤 Riêng 1 học sinh' },
+                              { id: 'all', label: '🌐 Toàn trường' },
+                            ] as { id: ContestAssignTarget; label: string }[]
+                          ).map((t) => (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onClick={() => setAssignTargetType(t.id)}
+                              className={`py-2 px-3 rounded-xl border text-xs font-bold cursor-pointer transition-all ${
+                                assignTargetType === t.id
+                                  ? 'bg-emerald-600 text-white border-emerald-700 shadow-xs'
+                                  : 'bg-white text-slate-700 border-slate-300 hover:border-emerald-400'
+                              }`}
+                            >
+                              {t.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {assignTargetType === 'class' && (
+                          <select
+                            value={targetClassId}
+                            onChange={(e) => setTargetClassId(e.target.value)}
+                            className="w-full sm:w-80 px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                          >
+                            <option value="">-- Chọn lớp cần giao bài --</option>
+                            {classes.map((cl) => (
+                              <option key={cl.id} value={cl.id}>
+                                {cl.name} ({cl.classCode})
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                        {assignTargetType === 'student_group' && (
+                          <div className="bg-white border border-slate-200 rounded-2xl p-3.5 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <select
+                                  value={groupFilterClassId}
+                                  onChange={(e) => setGroupFilterClassId(e.target.value)}
+                                  className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none"
+                                >
+                                  <option value="all">Lọc mọi lớp</option>
+                                  {classes.map((cl) => (
+                                    <option key={cl.id} value={cl.id}>
+                                      {cl.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  type="text"
+                                  value={groupStudentSearch}
+                                  onChange={(e) => setGroupStudentSearch(e.target.value)}
+                                  placeholder="Tìm học sinh..."
+                                  className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none w-44"
+                                />
+                              </div>
+                              <div className="flex items-center gap-2 text-xs">
+                                <span className="font-bold text-emerald-700">
+                                  Đã chọn {assignedStudentIds.length} HS
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAssignedStudentIds(studentsForGroupPicker.map((s) => s.uid))
+                                  }
+                                  className="text-sky-700 font-semibold hover:underline cursor-pointer"
+                                >
+                                  Chọn hết
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setAssignedStudentIds([])}
+                                  className="text-rose-600 font-semibold hover:underline cursor-pointer"
+                                >
+                                  Xóa chọn
+                                </button>
+                              </div>
+                            </div>
+
+                            {studentsForGroupPicker.length === 0 ? (
+                              <p className="text-xs text-slate-500 py-3 text-center">
+                                Chưa có tài khoản học sinh nào phù hợp.
+                              </p>
+                            ) : (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 max-h-40 overflow-y-auto">
+                                {studentsForGroupPicker.map((st) => {
+                                  const checked = assignedStudentIds.includes(st.uid);
+                                  return (
+                                    <label
+                                      key={st.uid}
+                                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer ${
+                                        checked
+                                          ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-semibold'
+                                          : 'bg-white border-slate-200 text-slate-700'
+                                      }`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={(e) => {
+                                          if (e.target.checked) {
+                                            setAssignedStudentIds((prev) => [...prev, st.uid]);
+                                          } else {
+                                            setAssignedStudentIds((prev) =>
+                                              prev.filter((id) => id !== st.uid)
+                                            );
+                                          }
+                                        }}
+                                        className="rounded border-slate-300 text-emerald-600"
+                                      />
+                                      <span className="truncate">
+                                        {st.name}
+                                        {st.className ? ` (${st.className})` : ''}
+                                      </span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {assignTargetType === 'individual' && (
+                          <select
+                            value={individualStudentId}
+                            onChange={(e) => setIndividualStudentId(e.target.value)}
+                            className="w-full sm:w-96 px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:border-sky-600 focus:outline-none"
+                          >
+                            <option value="">-- Chọn đích danh 1 học sinh --</option>
+                            {students.map((st) => (
+                              <option key={st.uid} value={st.uid}>
+                                {st.name} · {st.className || 'Chưa xếp lớp'} (
+                                {getDisplayLoginId(st.email, st.username)})
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+
+                      <div className="flex justify-end pt-2 border-t border-sky-200">
+                        <button
+                          type="submit"
+                          className="px-6 py-2.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl cursor-pointer shadow-xs"
+                        >
+                          Khởi Tạo &amp; Phát Đề Thi Ngay
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              )}
+
+              {/* Contests List */}
+              <div className="space-y-4">
+                <h3 className="text-base font-bold text-slate-900">
+                  Danh sách kỳ thi &amp; bài giao ({filteredContests.length})
+                </h3>
+                {loading ? (
+                  <p className="text-sm text-slate-500 py-6 text-center">Đang tải dữ liệu...</p>
+                ) : filteredContests.length === 0 ? (
+                  <p className="text-sm text-slate-500 py-6 text-center bg-slate-50 rounded-2xl border border-slate-200">
+                    Chưa có kỳ thi nào dành cho bạn.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 gap-4">
+                    {filteredContests.map((c) => {
+                      const contestSubs = submissions.filter((s) => s.contestId === c.id);
+                      const myBestSub =
+                        currentUser?.role === 'student'
+                          ? contestSubs
+                              .filter((s) => s.userId === currentUser.uid)
+                              .sort((a, b) => b.score / Math.max(1, b.total) - a.score / Math.max(1, a.total))[0]
+                          : null;
+                      const showResults = expandedResultsContestId === c.id;
+
+                      return (
+                        <div
+                          key={c.id}
+                          className="p-5 border border-slate-200 rounded-2xl bg-white space-y-3 shadow-xs"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="space-y-1.5 min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-sky-100 text-sky-800">
+                                  {c.subject === 'math'
+                                    ? 'Toán 4'
+                                    : c.subject === 'vietnamese'
+                                      ? 'Tiếng Việt 4'
+                                      : 'Tiếng Anh 4'}
+                                </span>
+                                <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-indigo-100 text-indigo-800">
+                                  {getExamTypeShortLabel(c.examType)}
+                                </span>
+                                <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-amber-100 text-amber-900">
+                                  {getAssignTargetSummary(c)}
+                                </span>
+                                {myBestSub && (
+                                  <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-100 text-emerald-800">
+                                    ✓ Đã thi: {Math.round((myBestSub.score / Math.max(1, myBestSub.total)) * 100) / 10}/10 điểm
+                                  </span>
+                                )}
+                              </div>
+                              <h4 className="text-base font-bold text-slate-900">{c.title}</h4>
+                              {c.scopeLabel && (
+                                <p className="text-xs text-slate-500">
+                                  Phạm vi: <strong className="text-slate-700">{c.scopeLabel}</strong>
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              {canManage && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedResultsContestId(showResults ? null : c.id)
+                                  }
+                                  className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-xl cursor-pointer"
+                                >
+                                  <BarChart3 className="w-3.5 h-3.5" />
+                                  <span>Kết quả ({contestSubs.length})</span>
+                                </button>
+                              )}
+                              {onPrintContest && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onPrintContest(c);
+                                    onClose();
+                                  }}
+                                  className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer"
+                                  title="Xem bản in giấy"
+                                >
+                                  <Printer className="w-3.5 h-3.5" />
+                                  <span>In đề</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onOpenTestContest(c);
+                                  onClose();
+                                }}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-xl cursor-pointer shadow-xs"
+                              >
+                                <Play className="w-3.5 h-3.5 fill-white" />
+                                <span>{canManage ? 'Làm thử' : myBestSub ? 'Thi lại' : 'Vào Thi Ngay'}</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-4 text-xs text-slate-500 pt-2 border-t border-slate-100">
+                            <span>GV: {c.teacherName}</span>
+                            <span>Hạn nộp: {formatDateVN(c.endDate)}</span>
+                            <span>{c.questions.length} câu hỏi</span>
+                            <span>Thời gian: {c.durationMinutes || 20} phút</span>
+                            {c.difficultyFilter && c.difficultyFilter !== 'all' && (
+                              <span className="font-semibold text-amber-700">
+                                Mức độ: {c.difficultyFilter === 'basic' ? 'Cơ bản' : 'Nâng cao'}
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Teacher Submission Results Table */}
+                          {canManage && showResults && (
+                            <div className="mt-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+                              <h5 className="text-xs font-bold text-slate-800">
+                                Thống kê bài nộp học sinh ({contestSubs.length} lượt nộp)
+                              </h5>
+                              {contestSubs.length === 0 ? (
+                                <p className="text-xs text-slate-500">
+                                  Chưa có học sinh nào nộp bài cho kỳ thi này.
+                                </p>
+                              ) : (
+                                <div className="overflow-x-auto">
+                                  <table className="w-full text-xs text-left border-collapse">
+                                    <thead>
+                                      <tr className="border-b border-slate-200 text-slate-500">
+                                        <th className="py-1.5 px-2">Học sinh</th>
+                                        <th className="py-1.5 px-2">Lớp</th>
+                                        <th className="py-1.5 px-2">Số câu đúng</th>
+                                        <th className="py-1.5 px-2">Điểm / 10</th>
+                                        <th className="py-1.5 px-2">Thời gian</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100">
+                                      {contestSubs
+                                        .slice()
+                                        .sort((a, b) => b.score / Math.max(1, b.total) - a.score / Math.max(1, a.total))
+                                        .map((sub) => {
+                                          const s10 =
+                                            Math.round((sub.score / Math.max(1, sub.total)) * 100) / 10;
+                                          const mins = Math.floor((sub.timeSpentSeconds || 0) / 60);
+                                          const secs = (sub.timeSpentSeconds || 0) % 60;
+                                          return (
+                                            <tr key={sub.id}>
+                                              <td className="py-1.5 px-2 font-bold text-slate-900">
+                                                {sub.studentName}
+                                              </td>
+                                              <td className="py-1.5 px-2 text-slate-600">
+                                                {sub.className || '—'}
+                                              </td>
+                                              <td className="py-1.5 px-2 font-math">
+                                                {sub.score}/{sub.total}
+                                              </td>
+                                              <td className="py-1.5 px-2 font-bold font-math text-emerald-700">
+                                                {s10} điểm
+                                              </td>
+                                              <td className="py-1.5 px-2 font-mono text-slate-600">
+                                                {mins}p {secs}s
+                                              </td>
+                                            </tr>
+                                          );
+                                        })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
