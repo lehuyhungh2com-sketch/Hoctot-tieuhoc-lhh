@@ -78,7 +78,7 @@ async function compressImageFile(
     const img = new Image();
     img.onerror = () => reject(new Error('Ảnh bị lỗi hoặc không đúng định dạng JPG/PNG/WEBP.'));
     img.onload = () => {
-      const maxDim = 1800;
+      const maxDim = 1500;
       let w = img.width;
       let h = img.height;
       if (w > maxDim || h > maxDim) {
@@ -99,7 +99,7 @@ async function compressImageFile(
         return;
       }
       ctx.drawImage(img, 0, 0, w, h);
-      const fullBase64 = canvas.toDataURL('image/jpeg', 0.88);
+      const fullBase64 = canvas.toDataURL('image/jpeg', 0.84);
 
       const tMax = 240;
       const tRatio = Math.min(1, tMax / Math.max(w, h));
@@ -200,14 +200,29 @@ export async function parseMultipleFilesOnServer(params: {
     }),
   });
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || 'Không thể phân tích file tài liệu. Vui lòng thử lại.');
+  const rawText = await res.text().catch(() => '');
+  let data: { error?: string; worksheet?: ScannedWorksheet } = {};
+  try {
+    data = rawText.trim() ? JSON.parse(rawText.trim()) : {};
+  } catch {
+    data = {};
+  }
+
+  if (!res.ok || data.error || !data.worksheet) {
+    if (data.error) {
+      throw new Error(data.error);
+    }
+    if (res.status === 504 || res.status === 503) {
+      throw new Error(
+        'Máy chủ AI đang bận hoặc xử lý hơi lâu. Phụ huynh vui lòng chờ 10 giây rồi bấm chuẩn hóa lại nhé!'
+      );
+    }
+    throw new Error('Không thể phân tích file tài liệu. Vui lòng thử lại.');
   }
 
   return {
-    ...(data.worksheet as ScannedWorksheet),
-    sourceFileName: data.worksheet?.sourceFileName || combinedFileNames,
+    ...data.worksheet,
+    sourceFileName: data.worksheet.sourceFileName || combinedFileNames,
     imageThumbnail: firstThumb,
   };
 }

@@ -10,8 +10,9 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const MODEL_NAME = 'gemini-4-hydrogen';
+const FAST_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 
-function getAiClient(): GoogleGenAI {
+function getAiClient(timeoutMs?: number): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error('MISSING_API_KEY');
@@ -19,6 +20,7 @@ function getAiClient(): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      ...(timeoutMs ? { timeout: timeoutMs } : {}),
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -26,22 +28,49 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-function handleAiError(res: Response, error: unknown, fallbackMsg: string) {
+function classifyAiError(error: unknown, fallbackMsg: string): { status: number; message: string } {
   const errMsg = error instanceof Error ? error.message : String(error);
   console.error('[Gemini API Error]:', errMsg);
-  if (errMsg === 'MISSING_API_KEY' || errMsg.includes('API_KEY_INVALID') || errMsg.includes('PERMISSION_DENIED')) {
-    return res.status(403).json({
-      error: 'Chưa cấu hình hoặc khóa API Gemini không hợp lệ. Vui lòng kiểm tra trong mục Settings > Secrets.',
-    });
+  if (
+    errMsg === 'MISSING_API_KEY' ||
+    errMsg.includes('API_KEY_INVALID') ||
+    errMsg.includes('PERMISSION_DENIED')
+  ) {
+    return {
+      status: 403,
+      message:
+        'Chưa cấu hình hoặc khóa API Gemini không hợp lệ. Vui lòng kiểm tra trong mục Settings > Secrets.',
+    };
   }
   if (errMsg.includes('RESOURCE_EXHAUSTED') || errMsg.includes('429')) {
-    return res.status(429).json({
-      error: 'Hệ thống AI đang bận hoặc hết lượt dùng miễn phí. Con hãy đợi một lát rồi thử lại nhé!',
-    });
+    return {
+      status: 429,
+      message:
+        'Hệ thống AI đang tạm hết lượt miễn phí trong phút này. Hãy chờ khoảng 1 phút rồi thử lại nhé!',
+    };
   }
-  return res.status(502).json({
-    error: fallbackMsg,
-  });
+  if (
+    errMsg.includes('503') ||
+    errMsg.includes('service_unavailable') ||
+    errMsg.includes('UNAVAILABLE') ||
+    errMsg.includes('high demand') ||
+    errMsg.includes('PARSE_TIMEOUT')
+  ) {
+    return {
+      status: 503,
+      message:
+        'Máy chủ AI đang quá tải tạm thời. Vui lòng chờ 10–15 giây rồi bấm thử lại nhé!',
+    };
+  }
+  return {
+    status: 502,
+    message: fallbackMsg,
+  };
+}
+
+function handleAiError(res: Response, error: unknown, fallbackMsg: string) {
+  const { status, message } = classifyAiError(error, fallbackMsg);
+  return res.status(status).json({ error: message });
 }
 
 type Subject = 'math' | 'vietnamese' | 'english';
@@ -765,25 +794,61 @@ ${sampleList}`;
 
         if (fileKind === 'docx') {
           let extractedText = '';
+          const docxEmbeddedImages: Array<{ mime_type: string; data: string }> = [];
           try {
             const result = await mammoth.extractRawText({ buffer });
             extractedText = (result.value || '').replace(/\r\n/g, '\n').trim();
+
+            // If the Word document has very little text (e.g. screenshots pasted inside Word), extract embedded images too
+            if (extractedText.length < 40) {
+              await mammoth.convertToHtml(
+                { buffer },
+                {
+                  convertImage: mammoth.images.imgElement(async (image) => {
+                    if (
+                      docxEmbeddedImages.length < 4 &&
+                      ['image/jpeg', 'image/png', 'image/webp'].includes(image.contentType)
+                    ) {
+                      const imgB64 = await image.read('base64');
+                      if (imgB64 && imgB64.length < 8 * 1024 * 1024) {
+                        docxEmbeddedImages.push({
+                          mime_type: image.contentType,
+                          data: imgB64,
+                        });
+                      }
+                    }
+                    return { src: '' };
+                  }),
+                }
+              );
+            }
           } catch {
             return res.status(400).json({
               error:
                 'Không đọc được file Word (.docx) này. Vui lòng kiểm tra file không bị hỏng hoặc mật khẩu bảo vệ.',
             });
           }
-          if (extractedText.length < 10) {
+
+          if (extractedText.length < 10 && docxEmbeddedImages.length === 0) {
             return res.status(422).json({
               error:
-                'File Word (.docx) này có vẻ trống hoặc chỉ chứa ảnh dán bên trong. Nếu đề là ảnh dán trong Word, hãy xuất ra PDF hoặc tải trực tiếp file ảnh nhé!',
+                'File Word (.docx) này có vẻ trống hoặc chỉ chứa định dạng không đọc được. Hãy xuất ra PDF hoặc chụp ảnh phiếu rồi tải lên nhé!',
             });
           }
-          contentParts.push({
-            type: 'text',
-            text: `--- NỘI DUNG TÀI LIỆU WORD "${safeName}" ---\n${extractedText.slice(0, 45000)}`,
-          });
+
+          if (extractedText.length >= 10) {
+            contentParts.push({
+              type: 'text',
+              text: `--- NỘI DUNG TÀI LIỆU WORD "${safeName}" ---\n${extractedText.slice(0, 35000)}`,
+            });
+          }
+          for (const embImg of docxEmbeddedImages) {
+            contentParts.push({
+              type: 'image',
+              mime_type: embImg.mime_type,
+              data: embImg.data,
+            });
+          }
         } else if (fileKind === 'txt') {
           const extractedText = buffer.toString('utf8').replace(/\r\n/g, '\n').trim();
           if (extractedText.length < 10) {
@@ -793,7 +858,7 @@ ${sampleList}`;
           }
           contentParts.push({
             type: 'text',
-            text: `--- NỘI DUNG TÀI LIỆU VĂN BẢN "${safeName}" ---\n${extractedText.slice(0, 45000)}`,
+            text: `--- NỘI DUNG TÀI LIỆU VĂN BẢN "${safeName}" ---\n${extractedText.slice(0, 35000)}`,
           });
         } else if (fileKind === 'pdf') {
           contentParts.push({
@@ -830,25 +895,24 @@ ${sampleList}`;
 
       const tutoringExtraRule =
         mode === 'tutoring'
-          ? '\n7. ĐẶC BIỆT CHO PHIẾU HỌC THÊM: Ở trường "hint", hãy viết hướng dẫn học bài theo kiểu gia sư tiểu học (nhắc công thức/quy tắc cần nhớ + gợi ý bước làm đầu tiên thật dễ hiểu, TUYỆT ĐỐI KHÔNG tiết lộ kết quả cuối cùng) để nếu con làm chưa được thì đọc gợi ý là tự suy nghĩ ra cách giải. Ở trường "explanation", trình bày lời giải chi tiết từng bước thật mạch lạc.'
+          ? '\n7. ĐẶC BIỆT CHO PHIẾU HỌC THÊM: "hint" viết súc tích 1-2 câu gợi ý công thức/bước làm đầu tiên (TUYỆT ĐỐI KHÔNG lộ đáp án). "explanation" viết lời giải từng bước ngắn gọn 2-3 câu.'
           : '';
 
-      const baseInstruction = `Hãy đọc kỹ toàn bộ nội dung ${docRoleLabel} lớp 4 sau đây (${safeNames.length} tệp/trang: "${safeFileName}") và chuyển đổi toàn bộ các câu hỏi thành JSON chuẩn để học sinh làm bài trực tiếp và tự động chấm điểm trên phần mềm.
+      const baseInstruction = `Hãy đọc toàn bộ ${docRoleLabel} lớp 4 sau (${safeNames.length} tệp/trang: "${safeFileName}") và chuyển các câu hỏi thành JSON chuẩn để học sinh làm bài trực tiếp.
 ${subjectInstruction}
-Quy tắc trích xuất BẮT BUỘC:
-1. Đặt tiêu đề ngắn gọn, rõ ràng (title) phản ánh đúng tên đề/phiếu trong tài liệu (nếu tài liệu có sẵn tiêu đề thì giữ nguyên gọn gàng).
-2. Trích xuất ĐẦY ĐỦ và CHÍNH XÁC từng câu hỏi theo đúng thứ tự từ trang đầu đến trang cuối (tối đa 40 câu). Không bỏ sót câu nào, giữ đúng số liệu và yêu cầu đề bài.
-3. Nếu một bài có nhiều ý nhỏ độc lập (ví dụ Bài 1 gồm câu a, b, c, d), có thể tách thành các câu hỏi riêng rõ ràng để học sinh nhập từng đáp án dễ dàng.
-4. Phân loại dạng câu hỏi (type):
-   - "mcq": Khi câu hỏi có các phương án lựa chọn (A, B, C, D). Đưa danh sách phương án sạch sẽ vào mảng "options" (bỏ tiền tố "A.", "B.", "C.", "D." ở đầu mỗi lựa chọn), và trường "answer" PHẢI TRÙNG KHỚP HOÀN TOÀN với đúng 1 phần tử trong mảng "options".
-   - "fill": Khi là câu điền số, điền từ, tính toán, đặt tính rồi tính, toán có lời văn, viết câu... Trường "answer" là đáp án ngắn gọn, chuẩn xác (ví dụ "1250", "3/4", "45 cm²", "She is reading a book").
-5. Nếu câu hỏi thuộc phần Đọc hiểu có đoạn văn/bài thơ đi kèm, hãy đưa đoạn văn đó vào trường "passage" của các câu hỏi liên quan để học sinh đọc được khi làm bài.
-6. Tự giải cẩn thận từng câu để cung cấp chính xác:
-   - answer: Đáp án đúng 100% (nếu file có sẵn bảng đáp án ở cuối thì đối chiếu và dùng đáp án chuẩn xác đó, không biến bảng đáp án thành câu hỏi).
-   - hint: Hướng dẫn tư duy từng bước (tuyệt đối không lộ đáp án).
-   - explanation: Lời giải chi tiết, dễ hiểu cho học sinh lớp 4 (giọng Thầy/Cô AI gọi con).
-   - topic: Tên chuyên đề/dạng bài ngắn gọn.
-   - level: "basic" (nhận biết/thông hiểu) hoặc "advanced" (vận dụng/nâng cao).
+Quy tắc BẮT BUỘC:
+1. Đặt tiêu đề ngắn gọn (title) theo tài liệu.
+2. Trích xuất đầy đủ, chính xác từng câu hỏi theo thứ tự (tối đa 35 câu). Nếu 1 bài có nhiều ý nhỏ a, b, c, d độc lập thì tách thành các câu riêng.
+3. Phân loại trường "type" CHỈ dùng đúng 1 trong 2 giá trị "mcq" hoặc "fill":
+   - "mcq": Khi câu hỏi có phương án chọn (A, B, C, D). Đưa danh sách phương án sạch vào "options" (bỏ A., B., C., D.), và "answer" trùng khớp hoàn toàn với 1 phần tử trong "options".
+   - "fill": Khi điền số, điền từ, đặt tính, giải toán lời văn, sắp xếp từ, viết câu... "answer" là đáp án ngắn gọn chuẩn xác.
+4. Nếu có đoạn văn đọc hiểu chung, đưa đoạn văn vào trường "passage" của các câu liên quan.
+5. Tự giải cẩn thận từng câu:
+   - answer: Đáp án đúng 100% (nếu tài liệu có bảng đáp án ở cuối thì đối chiếu dùng đáp án đó, không biến bảng đáp án thành câu hỏi).
+   - hint: 1-2 câu ngắn gọn hướng dẫn cách làm bằng tiếng Việt (tuyệt đối không lộ kết quả).
+   - explanation: 1-3 câu giải thích rõ ràng bằng tiếng Việt (xưng Thầy/Cô AI gọi con).
+   - topic: Tên dạng bài ngắn gọn.
+   - level: Chỉ dùng "basic" hoặc "advanced".
    - speakText: CHỈ điền nếu là môn Tiếng Anh (câu/từ tiếng Anh cần đọc).${tutoringExtraRule}`;
 
       const interactionInput: InteractionPart[] = [
@@ -856,171 +920,296 @@ Quy tắc trích xuất BẮT BUỘC:
         { type: 'text', text: baseInstruction },
       ];
 
-      const ai = getAiClient();
-      const interaction = await ai.interactions.create({
-        model: MODEL_NAME,
-        input: interactionInput,
-        system_instruction: TUTOR_SYSTEM_PROMPT,
-        store: false,
-        generation_config: {
-          thinking_level: 'medium',
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              title: { type: 'string' },
-              subject: { type: 'string', description: "'math', 'vietnamese' hoặc 'english'" },
-              summary: { type: 'string' },
-              questions: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    prompt: { type: 'string' },
-                    passage: { type: 'string' },
-                    type: { type: 'string', description: "'mcq' hoặc 'fill'" },
-                    options: { type: 'array', items: { type: 'string' } },
-                    answer: { type: 'string' },
-                    hint: { type: 'string' },
-                    explanation: { type: 'string' },
-                    topic: { type: 'string' },
-                    level: { type: 'string', description: "'basic' hoặc 'advanced'" },
-                    speakText: { type: 'string' },
-                  },
-                  required: ['prompt', 'type', 'answer', 'hint', 'explanation', 'topic'],
+      const parseSchema = {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          subject: {
+            type: 'string',
+            enum: ['math', 'vietnamese', 'english'],
+            description: "'math', 'vietnamese' hoặc 'english'",
+          },
+          summary: { type: 'string' },
+          questions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                prompt: { type: 'string' },
+                passage: { type: 'string' },
+                type: {
+                  type: 'string',
+                  enum: ['mcq', 'fill'],
+                  description: "'mcq' hoặc 'fill'",
                 },
+                options: { type: 'array', items: { type: 'string' } },
+                answer: { type: 'string' },
+                hint: { type: 'string' },
+                explanation: { type: 'string' },
+                topic: { type: 'string' },
+                level: {
+                  type: 'string',
+                  enum: ['basic', 'advanced'],
+                  description: "'basic' hoặc 'advanced'",
+                },
+                speakText: { type: 'string' },
               },
+              required: ['prompt', 'type', 'answer', 'hint', 'explanation', 'topic'],
             },
-            required: ['title', 'subject', 'questions'],
           },
         },
-      });
+        required: ['title', 'subject', 'questions'],
+      };
 
-      const rawOutput = (interaction.output_text ?? '{}')
-        .trim()
-        .replace(/^```json\s*/i, '')
-        .replace(/^```\s*/i, '')
-        .replace(/\s*```$/i, '')
-        .trim();
-
-      let parsed: Record<string, unknown> = {};
-      try {
-        parsed = JSON.parse(rawOutput);
-      } catch {
-        return res.status(502).json({
-          error: 'AI trả về định dạng chưa chuẩn khi đọc tài liệu. Thầy/cô vui lòng bấm thử lại nhé!',
-        });
+      // Send headers immediately and trickle valid leading JSON whitespace every 5s so reverse proxies never drop long-running OCR/DOCX calls with a 504 Gateway Timeout
+      res.status(200);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      if (typeof res.flushHeaders === 'function') {
+        res.flushHeaders();
       }
+      const keepAliveTimer = setInterval(() => {
+        if (!res.writableEnded) {
+          res.write(' ');
+        }
+      }, 5000);
 
-      const subject: Subject =
-        subjectHint === 'math' || subjectHint === 'vietnamese' || subjectHint === 'english'
-          ? subjectHint
-          : normalizeSubject(parsed.subject);
+      const finishJson = (payload: Record<string, unknown>) => {
+        clearInterval(keepAliveTimer);
+        if (!res.writableEnded) {
+          res.end(JSON.stringify(payload));
+        }
+      };
 
-      const stripOptionPrefix = (s: string) => s.replace(/^[A-Da-d]\s*[.):\-]\s*/, '').trim();
+      const callModelWithTimeout = async (
+        model: string,
+        thinkingLevel: 'minimal' | 'low',
+        timeoutMs: number
+      ) => {
+        const scopedAi = getAiClient(timeoutMs);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            scopedAi.interactions.create({
+              model,
+              input: interactionInput,
+              system_instruction: TUTOR_SYSTEM_PROMPT,
+              store: false,
+              generation_config: {
+                thinking_level: thinkingLevel,
+              },
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: parseSchema,
+              },
+            }),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error('PARSE_TIMEOUT')), timeoutMs);
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
 
-      const rawQuestions = Array.isArray(parsed.questions) ? parsed.questions.slice(0, 40) : [];
-      const questions = rawQuestions
-        .map((item: unknown, idx: number) => {
-          const q = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
-          const promptStr = String(q.prompt ?? '').trim();
-          if (!promptStr) return null;
+      const modelAttempts: Array<{ model: string; thinking: 'minimal' | 'low'; timeoutMs: number }> = [
+        { model: MODEL_NAME, thinking: 'low', timeoutMs: 18000 },
+        { model: FAST_FALLBACK_MODEL, thinking: 'minimal', timeoutMs: 32000 },
+        { model: FAST_FALLBACK_MODEL, thinking: 'minimal', timeoutMs: 35000 },
+      ];
 
-          const rawOpts = Array.isArray(q.options)
-            ? q.options.map((o) => stripOptionPrefix(String(o ?? '').trim())).filter(Boolean)
-            : [];
-          const uniqueOpts = Array.from(new Set(rawOpts));
-          const isMcq = q.type === 'mcq' && uniqueOpts.length >= 2;
+      let interaction: Awaited<ReturnType<typeof callModelWithTimeout>> | null = null;
+      let lastError: unknown = null;
 
-          let finalAnswer = String(q.answer ?? '').trim();
-          if (isMcq) {
-            const cleanedAns = stripOptionPrefix(finalAnswer);
-            const exactMatch = uniqueOpts.find((o) => o === finalAnswer || o === cleanedAns);
-            if (exactMatch) {
-              finalAnswer = exactMatch;
-            } else {
-              // Map letter answer like "A", "B", "C", "D" to corresponding option index
-              const letterMatch = finalAnswer.match(/^([A-Da-d])(?:[.):\-\s]|$)/);
-              if (letterMatch) {
-                const optIdx = letterMatch[1].toUpperCase().charCodeAt(0) - 65;
-                if (optIdx >= 0 && optIdx < uniqueOpts.length) {
-                  finalAnswer = uniqueOpts[optIdx];
-                }
-              }
-              if (!uniqueOpts.includes(finalAnswer)) {
-                const ciMatch = uniqueOpts.find(
-                  (o) => o.toLowerCase() === cleanedAns.toLowerCase()
-                );
-                finalAnswer = ciMatch || uniqueOpts[0];
-              }
+      try {
+        for (let attemptIdx = 0; attemptIdx < modelAttempts.length; attemptIdx += 1) {
+          const attempt = modelAttempts[attemptIdx];
+          try {
+            interaction = await callModelWithTimeout(
+              attempt.model,
+              attempt.thinking,
+              attempt.timeoutMs
+            );
+            if (interaction?.output_text && interaction.output_text.trim().length > 2) {
+              break;
+            }
+          } catch (err) {
+            lastError = err;
+            const errStr = err instanceof Error ? err.message : String(err);
+            console.warn(
+              `[parse-file] Attempt ${attemptIdx + 1} (${attempt.model}/${attempt.thinking}) failed:`,
+              errStr.slice(0, 220)
+            );
+            // Don't retry auth / key errors
+            if (
+              errStr === 'MISSING_API_KEY' ||
+              errStr.includes('API_KEY_INVALID') ||
+              errStr.includes('PERMISSION_DENIED')
+            ) {
+              throw err;
+            }
+            if (attemptIdx < modelAttempts.length - 1) {
+              await new Promise((r) => setTimeout(r, 1200));
             }
           }
+        }
 
-          const qLevel = q.level === 'advanced' ? ('advanced' as const) : ('basic' as const);
-          const passageStr = typeof q.passage === 'string' && q.passage.trim() ? q.passage.trim().slice(0, 2000) : undefined;
+        if (!interaction) {
+          throw lastError || new Error('PARSE_TIMEOUT');
+        }
 
-          return {
-            id: `file-${Date.now()}-${idx}`,
+        const cleanedOutput = (interaction.output_text ?? '{}')
+          .trim()
+          .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+
+        const firstBrace = cleanedOutput.indexOf('{');
+        const lastBrace = cleanedOutput.lastIndexOf('}');
+        const rawOutput =
+          firstBrace !== -1 && lastBrace > firstBrace
+            ? cleanedOutput.slice(firstBrace, lastBrace + 1)
+            : cleanedOutput;
+
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(rawOutput);
+        } catch {
+          return finishJson({
+            error: 'AI trả về định dạng chưa chuẩn khi đọc tài liệu. Vui lòng bấm thử lại nhé!',
+          });
+        }
+
+        const subject: Subject =
+          subjectHint === 'math' || subjectHint === 'vietnamese' || subjectHint === 'english'
+            ? subjectHint
+            : normalizeSubject(parsed.subject);
+
+        const stripOptionPrefix = (s: string) => s.replace(/^[A-Da-d]\s*[.):\-]\s*/, '').trim();
+
+        const rawQuestions = Array.isArray(parsed.questions) ? parsed.questions.slice(0, 40) : [];
+        const questions = rawQuestions
+          .map((item: unknown, idx: number) => {
+            const q = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+            const promptStr = String(q.prompt ?? '').trim();
+            if (!promptStr) return null;
+
+            const rawOpts = Array.isArray(q.options)
+              ? q.options.map((o) => stripOptionPrefix(String(o ?? '').trim())).filter(Boolean)
+              : [];
+            const uniqueOpts = Array.from(new Set(rawOpts));
+            const rawType = String(q.type ?? '').toLowerCase().trim();
+            const isMcq = uniqueOpts.length >= 2 && rawType !== 'fill';
+
+            let finalAnswer = String(q.answer ?? '').trim();
+            if (isMcq) {
+              const cleanedAns = stripOptionPrefix(finalAnswer);
+              const exactMatch = uniqueOpts.find((o) => o === finalAnswer || o === cleanedAns);
+              if (exactMatch) {
+                finalAnswer = exactMatch;
+              } else {
+                const letterMatch = finalAnswer.match(/^([A-Da-d])(?:[.):\-\s]|$)/);
+                if (letterMatch) {
+                  const optIdx = letterMatch[1].toUpperCase().charCodeAt(0) - 65;
+                  if (optIdx >= 0 && optIdx < uniqueOpts.length) {
+                    finalAnswer = uniqueOpts[optIdx];
+                  }
+                }
+                if (!uniqueOpts.includes(finalAnswer)) {
+                  const ciMatch = uniqueOpts.find(
+                    (o) => o.toLowerCase() === cleanedAns.toLowerCase()
+                  );
+                  finalAnswer = ciMatch || uniqueOpts[0];
+                }
+              }
+            }
+
+            const qLevel = q.level === 'advanced' ? ('advanced' as const) : ('basic' as const);
+            const passageStr =
+              typeof q.passage === 'string' && q.passage.trim()
+                ? q.passage.trim().slice(0, 2000)
+                : undefined;
+
+            return {
+              id: `file-${Date.now()}-${idx}`,
+              subject,
+              topic:
+                typeof q.topic === 'string' && q.topic.trim()
+                  ? q.topic.trim().slice(0, 120)
+                  : 'Phiếu bài tập của cô',
+              level: qLevel,
+              cognitiveLevel: qLevel === 'advanced' ? (3 as const) : (2 as const),
+              part: isMcq ? ('trac_nghiem' as const) : ('tu_luan' as const),
+              type: isMcq ? ('mcq' as const) : ('fill' as const),
+              prompt: promptStr,
+              passage: passageStr,
+              options: isMcq ? uniqueOpts : undefined,
+              answer: finalAnswer,
+              hint:
+                typeof q.hint === 'string' && q.hint.trim()
+                  ? q.hint.trim()
+                  : 'Con đọc kỹ đề bài và làm từng bước nhé.',
+              explanation: typeof q.explanation === 'string' ? q.explanation.trim() : '',
+              speakText:
+                subject === 'english' && typeof q.speakText === 'string' && q.speakText.trim()
+                  ? q.speakText.trim()
+                  : undefined,
+              isAiGenerated: true,
+            };
+          })
+          .filter((item): item is NonNullable<typeof item> => item !== null);
+
+        if (questions.length === 0) {
+          return finishJson({
+            error:
+              'AI chưa tìm thấy câu hỏi rõ ràng trong file này. Vui lòng kiểm tra lại nội dung file (hoặc chụp ảnh rõ nét hơn) rồi thử lại nhé!',
+          });
+        }
+
+        const customTitleClean =
+          typeof customTitle === 'string' && customTitle.trim()
+            ? customTitle.trim().slice(0, 160)
+            : '';
+        const defaultTitle = safeFileName.replace(/\.[^.]+$/, '') || 'Phiếu bài tập của cô';
+
+        return finishJson({
+          worksheet: {
+            id: `ws-file-${Date.now()}`,
+            title:
+              customTitleClean ||
+              (typeof parsed.title === 'string' && parsed.title.trim()
+                ? parsed.title.trim().slice(0, 160)
+                : defaultTitle),
             subject,
-            topic:
-              typeof q.topic === 'string' && q.topic.trim()
-                ? q.topic.trim().slice(0, 120)
-                : 'Đề từ file của cô',
-            level: qLevel,
-            cognitiveLevel: qLevel === 'advanced' ? (3 as const) : (2 as const),
-            part: isMcq ? ('trac_nghiem' as const) : ('tu_luan' as const),
-            type: isMcq ? ('mcq' as const) : ('fill' as const),
-            prompt: promptStr,
-            passage: passageStr,
-            options: isMcq ? uniqueOpts : undefined,
-            answer: finalAnswer,
-            hint:
-              typeof q.hint === 'string' && q.hint.trim()
-                ? q.hint.trim()
-                : 'Con đọc kỹ đề bài và làm từng bước nhé.',
-            explanation: typeof q.explanation === 'string' ? q.explanation.trim() : '',
-            speakText:
-              subject === 'english' && typeof q.speakText === 'string' && q.speakText.trim()
-                ? q.speakText.trim()
-                : undefined,
-            isAiGenerated: true,
-          };
-        })
-        .filter((item): item is NonNullable<typeof item> => item !== null);
-
-      if (questions.length === 0) {
-        return res.status(422).json({
-          error:
-            'AI chưa tìm thấy câu hỏi rõ ràng trong file này. Thầy/cô hãy kiểm tra lại nội dung file (hoặc chụp ảnh rõ nét hơn) rồi thử lại nhé!',
+            summary:
+              typeof parsed.summary === 'string' && parsed.summary.trim()
+                ? parsed.summary.trim().slice(0, 300)
+                : `Số hóa tự động từ "${safeFileName}" (${questions.length} câu hỏi).`,
+            sourceFileName: safeFileName,
+            createdAt: new Date().toISOString(),
+            questions,
+          },
         });
+      } catch (innerErr) {
+        const { message } = classifyAiError(
+          innerErr,
+          'Không thể phân tích file tài liệu lúc này. Vui lòng thử lại sau giây lát!'
+        );
+        return finishJson({ error: message });
       }
-
-      const customTitleClean =
-        typeof customTitle === 'string' && customTitle.trim() ? customTitle.trim().slice(0, 160) : '';
-      const defaultTitle = safeFileName.replace(/\.[^.]+$/, '') || 'Phiếu bài tập của cô';
-
-      return res.json({
-        worksheet: {
-          id: `ws-file-${Date.now()}`,
-          title:
-            customTitleClean ||
-            (typeof parsed.title === 'string' && parsed.title.trim()
-              ? parsed.title.trim().slice(0, 160)
-              : defaultTitle),
-          subject,
-          summary:
-            typeof parsed.summary === 'string' && parsed.summary.trim()
-              ? parsed.summary.trim().slice(0, 300)
-              : `Số hóa tự động từ "${safeFileName}" (${questions.length} câu hỏi).`,
-          sourceFileName: safeFileName,
-          createdAt: new Date().toISOString(),
-          questions,
-        },
-      });
     } catch (error) {
+      if (res.headersSent) {
+        if (!res.writableEnded) {
+          res.end(
+            JSON.stringify({
+              error: 'Không thể phân tích file tài liệu lúc này. Vui lòng thử lại sau giây lát!',
+            })
+          );
+        }
+        return;
+      }
       return handleAiError(
         res,
         error,
