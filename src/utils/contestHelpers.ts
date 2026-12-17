@@ -168,7 +168,9 @@ export function getAssignTargetSummary(contest: ContestItem): string {
       : `Nhóm ${count} học sinh`;
   }
   if (target === 'class') {
-    return `Lớp: ${contest.className || 'Theo lớp'}`;
+    const raw = (contest.className || '').trim();
+    if (!raw) return 'Theo lớp';
+    return /^lớp\b/i.test(raw) ? raw : `Lớp ${raw}`;
   }
   return 'Toàn trường (Mọi HS)';
 }

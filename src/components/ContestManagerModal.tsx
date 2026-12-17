@@ -73,6 +73,7 @@ import {
   canStudentAccessContest,
   getAnswerReviewModeShortLabel,
   getAssignTargetSummary,
+  getDeadlineBadgeInfo,
   getExamTypeShortLabel,
   getLessonsForExamScope,
 } from '../utils/contestHelpers';
@@ -1039,27 +1040,33 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
         <div
           className={
             embedded
-              ? 'px-6 py-5 border-b border-slate-200 bg-white flex items-center justify-between'
-              : 'bg-sky-700 px-6 py-5 text-white flex items-center justify-between'
+              ? 'px-4 py-4 sm:px-6 sm:py-5 border-b border-slate-200 bg-white flex items-center justify-between gap-3'
+              : 'bg-sky-700 px-4 py-4 sm:px-6 sm:py-5 text-white flex items-center justify-between gap-3'
           }
         >
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             <div
               className={
                 embedded
-                  ? 'w-10 h-10 rounded-xl bg-sky-50 border border-sky-200 flex items-center justify-center'
-                  : 'w-10 h-10 rounded-2xl bg-white/20 flex items-center justify-center'
+                  ? 'w-10 h-10 rounded-xl bg-sky-50 border border-sky-200 flex items-center justify-center shrink-0'
+                  : 'w-10 h-10 rounded-2xl bg-white/20 flex items-center justify-center shrink-0'
               }
             >
               <School className={embedded ? 'w-5 h-5 text-sky-700' : 'w-6 h-6 text-white'} />
             </div>
-            <div>
-              <h2 className={embedded ? 'text-lg font-bold text-slate-900' : 'text-lg font-bold'}>
+            <div className="min-w-0">
+              <h2
+                className={
+                  embedded
+                    ? 'text-base sm:text-lg font-bold text-slate-900 leading-snug'
+                    : 'text-base sm:text-lg font-bold leading-snug'
+                }
+              >
                 {canManage
                   ? 'Quản Lý Lớp Học, Tài Khoản Học Sinh & Kỳ Thi'
                   : 'Kỳ Thi & Bài Tập Giáo Viên Giao'}
               </h2>
-              <p className={embedded ? 'text-xs text-slate-500' : 'text-xs text-sky-100'}>
+              <p className={embedded ? 'text-xs text-slate-500 mt-0.5' : 'text-xs text-sky-100 mt-0.5'}>
                 {canManage
                   ? 'Tạo tài khoản học sinh đầy đủ hồ sơ, tạo lớp học, thêm học sinh vào lớp và giao kỳ thi linh hoạt'
                   : currentUser?.className
@@ -1072,73 +1079,71 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 text-white/80 hover:text-white rounded-lg hover:bg-white/10 cursor-pointer"
+              className="p-1.5 text-white/80 hover:text-white rounded-lg hover:bg-white/10 cursor-pointer shrink-0"
             >
               <X className="w-5 h-5" />
             </button>
           )}
         </div>
 
-        {/* Sub-tabs */}
-        <div className="flex flex-wrap items-center gap-2 px-6 py-3 bg-slate-50 border-b border-slate-200">
-          {canManage && (
-            <>
-              <button
-                type="button"
-                onClick={() => setActiveTab('classes')}
-                className={`px-4 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 ${
-                  activeTab === 'classes'
-                    ? 'bg-white text-sky-700 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <School className="w-4 h-4" />
-                <span>Lớp học &amp; Xếp HS vào lớp ({classes.length})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('students')}
-                className={`px-4 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 ${
-                  activeTab === 'students'
-                    ? 'bg-white text-sky-700 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <UserPlus className="w-4 h-4" />
-                <span>Tạo &amp; Quản lý Tài khoản HS ({students.length})</span>
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            onClick={() => setActiveTab('contests')}
-            className={`px-4 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 ${
-              activeTab === 'contests'
-                ? 'bg-white text-sky-700 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Clock className="w-4 h-4" />
-            <span>Kỳ thi &amp; Bài tập lớp ({filteredContests.length})</span>
-          </button>
-          {canManage && worksheetScannerContent && (
+        {/* Sub-tabs (Only shown when Teacher/Admin has multiple tabs) */}
+        {canManage && (
+          <div className="flex flex-wrap items-center gap-2 px-4 sm:px-6 py-3 bg-slate-50 border-b border-slate-200">
             <button
               type="button"
-              onClick={() => setActiveTab('scanner')}
-              className={`px-4 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 ${
-                activeTab === 'scanner'
+              onClick={() => setActiveTab('classes')}
+              className={`px-3.5 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 ${
+                activeTab === 'classes'
                   ? 'bg-white text-sky-700 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <ScanLine className="w-4 h-4" />
-              <span>Quét phiếu bài tập</span>
+              <School className="w-4 h-4 shrink-0" />
+              <span>Lớp học &amp; Xếp HS ({classes.length})</span>
             </button>
-          )}
-        </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('students')}
+              className={`px-3.5 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 ${
+                activeTab === 'students'
+                  ? 'bg-white text-sky-700 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <UserPlus className="w-4 h-4 shrink-0" />
+              <span>Tài khoản HS ({students.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('contests')}
+              className={`px-3.5 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 ${
+                activeTab === 'contests'
+                  ? 'bg-white text-sky-700 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Clock className="w-4 h-4 shrink-0" />
+              <span>Kỳ thi &amp; Bài tập ({filteredContests.length})</span>
+            </button>
+            {worksheetScannerContent && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('scanner')}
+                className={`px-3.5 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 ${
+                  activeTab === 'scanner'
+                    ? 'bg-white text-sky-700 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ScanLine className="w-4 h-4 shrink-0" />
+                <span>Quét phiếu bài tập</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
           {notice && (
             <div
               className={`p-3.5 rounded-xl text-xs font-medium flex flex-wrap items-center justify-between gap-2 ${
@@ -2484,153 +2489,224 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                           : null;
                       const showResults = expandedResultsContestId === c.id;
 
+                      const dueInfo = getDeadlineBadgeInfo(c.endDate);
+                      const bestScore10 = myBestSub
+                        ? Math.round((myBestSub.score / Math.max(1, myBestSub.total)) * 100) / 10
+                        : null;
+
                       return (
                         <div
                           key={c.id}
-                          className="p-5 border border-slate-200 rounded-2xl bg-white space-y-3 shadow-xs"
+                          className="p-4 sm:p-5 border border-slate-200 rounded-2xl bg-white space-y-3.5 shadow-xs hover:border-sky-300 transition-colors"
                         >
-                          <div className="flex flex-wrap items-start justify-between gap-3">
+                          {/* Row 1: Compact Metadata Strip + Single Status Badge */}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600 min-w-0">
+                              <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-sky-100 text-sky-800 whitespace-nowrap">
+                                {c.subject === 'math'
+                                  ? 'Toán 4'
+                                  : c.subject === 'vietnamese'
+                                    ? 'Tiếng Việt 4'
+                                    : 'Tiếng Anh 4'}
+                              </span>
+                              <span className="font-semibold text-indigo-700 whitespace-nowrap">
+                                {getExamTypeShortLabel(c.examType)}
+                              </span>
+                              <span className="text-slate-300" aria-hidden="true">·</span>
+                              <span className="font-semibold text-amber-800 whitespace-nowrap">
+                                {getAssignTargetSummary(c)}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {c.isLocked ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-rose-100 text-rose-800 whitespace-nowrap">
+                                  <Lock className="w-3 h-3" />
+                                  Đã khóa
+                                </span>
+                              ) : bestScore10 !== null ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-100 text-emerald-800 whitespace-nowrap">
+                                  ✓ Đã thi: {bestScore10}/10 điểm
+                                </span>
+                              ) : (
+                                <span
+                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap ${
+                                    dueInfo.expired
+                                      ? 'bg-slate-100 text-slate-600'
+                                      : dueInfo.urgent
+                                        ? 'bg-rose-100 text-rose-800'
+                                        : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                  }`}
+                                >
+                                  {dueInfo.label}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Row 2: Full-width Title & Scope + Desktop Actions */}
+                          <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3.5">
                             <div className="space-y-1.5 min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-sky-100 text-sky-800">
-                                  {c.subject === 'math'
-                                    ? 'Toán 4'
-                                    : c.subject === 'vietnamese'
-                                      ? 'Tiếng Việt 4'
-                                      : 'Tiếng Anh 4'}
+                              <h4 className="text-base sm:text-lg font-bold text-slate-900 leading-snug break-words">
+                                {c.title}
+                              </h4>
+                              {c.scopeLabel && (
+                                <p className="text-xs text-slate-600 leading-relaxed">
+                                  Phạm vi: <strong className="text-slate-800">{c.scopeLabel}</strong>
+                                </p>
+                              )}
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-slate-500 pt-1">
+                                <span className="whitespace-nowrap">
+                                  GV: <strong className="font-semibold text-slate-700">{c.teacherName}</strong>
                                 </span>
-                                <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-indigo-100 text-indigo-800">
-                                  {getExamTypeShortLabel(c.examType)}
+                                <span className="whitespace-nowrap">
+                                  {c.questions.length} câu · {c.durationMinutes || 20} phút
                                 </span>
-                                <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-amber-100 text-amber-900">
-                                  {getAssignTargetSummary(c)}
+                                <span className="whitespace-nowrap">
+                                  Hạn nộp: <strong className="font-semibold text-slate-700">{formatDateVN(c.endDate)}</strong>
                                 </span>
-                                <span className="px-2.5 py-0.5 rounded text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
-                                  🛡️ {getAnswerReviewModeShortLabel(c.answerReviewMode)}
+                                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 whitespace-nowrap">
+                                  <Shield className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                                  {getAnswerReviewModeShortLabel(c.answerReviewMode)}
                                 </span>
-                                {c.isLocked && (
-                                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded text-[11px] font-bold bg-rose-100 text-rose-800">
-                                    <Lock className="w-3 h-3" />
-                                    Đã khóa nộp bài
-                                  </span>
-                                )}
-                                {myBestSub && (
-                                  <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-100 text-emerald-800">
-                                    ✓ Đã thi: {Math.round((myBestSub.score / Math.max(1, myBestSub.total)) * 100) / 10}/10 điểm
+                                {c.difficultyFilter && c.difficultyFilter !== 'all' && (
+                                  <span className="font-semibold text-amber-700 whitespace-nowrap">
+                                    Mức độ: {c.difficultyFilter === 'basic' ? 'Cơ bản' : 'Nâng cao'}
                                   </span>
                                 )}
                               </div>
-                              <h4 className="text-base font-bold text-slate-900">{c.title}</h4>
-                              {c.scopeLabel && (
-                                <p className="text-xs text-slate-500">
-                                  Phạm vi: <strong className="text-slate-700">{c.scopeLabel}</strong>
-                                </p>
-                              )}
                             </div>
 
-                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                              {canManage && (
-                                <>
+                            {/* Action Buttons: Full-width balanced row on mobile, right-aligned on desktop */}
+                            {!canManage ? (
+                              <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 pt-2 border-t border-slate-100 lg:border-t-0 lg:pt-0 shrink-0">
+                                {onPrintContest && (
                                   <button
                                     type="button"
-                                    disabled={contestActionBusyId === c.id}
-                                    onClick={() =>
-                                      editingContestId === c.id
-                                        ? setEditingContestId(null)
-                                        : startEditContest(c)
-                                    }
-                                    className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-xl cursor-pointer disabled:opacity-50"
-                                    title="Chỉnh sửa tên, hạn nộp, thời gian hoặc chế độ hiện đáp án"
+                                    onClick={() => {
+                                      onPrintContest(c);
+                                      onClose();
+                                    }}
+                                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer whitespace-nowrap"
+                                    title="Xem bản in giấy"
                                   >
-                                    <Edit3 className="w-3.5 h-3.5" />
-                                    <span>Sửa</span>
+                                    <Printer className="w-4 h-4 shrink-0" />
+                                    <span>In đề</span>
                                   </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={Boolean(c.isLocked)}
+                                  onClick={() => {
+                                    onOpenTestContest(c);
+                                    onClose();
+                                  }}
+                                  className={`inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-xl cursor-pointer shadow-xs disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap ${
+                                    onPrintContest ? '' : 'col-span-2'
+                                  }`}
+                                >
+                                  <Play className="w-3.5 h-3.5 fill-white shrink-0" />
+                                  <span>
+                                    {c.isLocked
+                                      ? 'Đã khóa đề'
+                                      : myBestSub
+                                        ? 'Thi lại'
+                                        : 'Vào thi ngay'}
+                                  </span>
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 lg:border-t-0 lg:pt-0 lg:justify-end shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={contestActionBusyId === c.id}
+                                  onClick={() =>
+                                    editingContestId === c.id
+                                      ? setEditingContestId(null)
+                                      : startEditContest(c)
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-xl cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                                  title="Chỉnh sửa tên, hạn nộp, thời gian hoặc chế độ hiện đáp án"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                  <span>Sửa</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={contestActionBusyId === c.id}
+                                  onClick={() => handleToggleLockContest(c)}
+                                  className={`inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold rounded-xl border cursor-pointer disabled:opacity-50 whitespace-nowrap ${
+                                    c.isLocked
+                                      ? 'text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border-emerald-200'
+                                      : 'text-rose-800 bg-rose-50 hover:bg-rose-100 border-rose-200'
+                                  }`}
+                                  title={c.isLocked ? 'Mở lại đề cho học sinh làm' : 'Khóa đề tạm ngừng nhận bài nộp'}
+                                >
+                                  {c.isLocked ? (
+                                    <Unlock className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Lock className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>{c.isLocked ? 'Mở đề' : 'Khóa đề'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={contestActionBusyId === c.id}
+                                  onClick={() => handleDuplicateContest(c)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-xl cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                                  title="Nhân bản nhanh đề thi này thành một bản mới"
+                                >
+                                  <CopyPlus className="w-3.5 h-3.5" />
+                                  <span>Nhân bản</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setZaloModalState({ contest: c, mode: 'announce' })
+                                  }
+                                  className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-xl cursor-pointer whitespace-nowrap"
+                                  title="Tạo tin nhắn thông báo gửi nhóm Zalo lớp"
+                                >
+                                  <MessageSquareShare className="w-3.5 h-3.5" />
+                                  <span>Gửi Zalo</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedResultsContestId(showResults ? null : c.id)
+                                  }
+                                  className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-xl cursor-pointer whitespace-nowrap"
+                                >
+                                  <BarChart3 className="w-3.5 h-3.5" />
+                                  <span>Kết quả ({contestSubs.length})</span>
+                                </button>
+                                {onPrintContest && (
                                   <button
                                     type="button"
-                                    disabled={contestActionBusyId === c.id}
-                                    onClick={() => handleToggleLockContest(c)}
-                                    className={`inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold rounded-xl border cursor-pointer disabled:opacity-50 ${
-                                      c.isLocked
-                                        ? 'text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border-emerald-200'
-                                        : 'text-rose-800 bg-rose-50 hover:bg-rose-100 border-rose-200'
-                                    }`}
-                                    title={c.isLocked ? 'Mở lại đề cho học sinh làm' : 'Khóa đề tạm ngừng nhận bài nộp'}
+                                    onClick={() => {
+                                      onPrintContest(c);
+                                      onClose();
+                                    }}
+                                    className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer whitespace-nowrap"
+                                    title="Xem bản in giấy"
                                   >
-                                    {c.isLocked ? (
-                                      <Unlock className="w-3.5 h-3.5" />
-                                    ) : (
-                                      <Lock className="w-3.5 h-3.5" />
-                                    )}
-                                    <span>{c.isLocked ? 'Mở đề' : 'Khóa đề'}</span>
+                                    <Printer className="w-3.5 h-3.5" />
+                                    <span>In đề</span>
                                   </button>
-                                  <button
-                                    type="button"
-                                    disabled={contestActionBusyId === c.id}
-                                    onClick={() => handleDuplicateContest(c)}
-                                    className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-xl cursor-pointer disabled:opacity-50"
-                                    title="Nhân bản nhanh đề thi này thành một bản mới"
-                                  >
-                                    <CopyPlus className="w-3.5 h-3.5" />
-                                    <span>Nhân bản</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setZaloModalState({ contest: c, mode: 'announce' })
-                                    }
-                                    className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-xl cursor-pointer"
-                                    title="Tạo tin nhắn thông báo gửi nhóm Zalo lớp"
-                                  >
-                                    <MessageSquareShare className="w-3.5 h-3.5" />
-                                    <span>Gửi Zalo</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setExpandedResultsContestId(showResults ? null : c.id)
-                                    }
-                                    className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-xl cursor-pointer"
-                                  >
-                                    <BarChart3 className="w-3.5 h-3.5" />
-                                    <span>Kết quả ({contestSubs.length})</span>
-                                  </button>
-                                </>
-                              )}
-                              {onPrintContest && (
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    onPrintContest(c);
+                                    onOpenTestContest(c);
                                     onClose();
                                   }}
-                                  className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer"
-                                  title="Xem bản in giấy"
+                                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-xl cursor-pointer shadow-xs whitespace-nowrap"
                                 >
-                                  <Printer className="w-3.5 h-3.5" />
-                                  <span>In đề</span>
+                                  <Play className="w-3.5 h-3.5 fill-white" />
+                                  <span>Làm thử</span>
                                 </button>
-                              )}
-                              <button
-                                type="button"
-                                disabled={!canManage && Boolean(c.isLocked)}
-                                onClick={() => {
-                                  onOpenTestContest(c);
-                                  onClose();
-                                }}
-                                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-xl cursor-pointer shadow-xs disabled:opacity-45 disabled:cursor-not-allowed"
-                              >
-                                <Play className="w-3.5 h-3.5 fill-white" />
-                                <span>
-                                  {!canManage && c.isLocked
-                                    ? 'Đã khóa đề'
-                                    : canManage
-                                      ? 'Làm thử'
-                                      : myBestSub
-                                        ? 'Thi lại'
-                                        : 'Vào Thi Ngay'}
-                                </span>
-                              </button>
-                            </div>
+                              </div>
+                            )}
                           </div>
 
                           {/* Inline Quick Edit Drawer for Teachers */}
@@ -2726,18 +2802,6 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                               </div>
                             </form>
                           )}
-
-                          <div className="flex flex-wrap items-center gap-4 text-xs text-slate-500 pt-2 border-t border-slate-100">
-                            <span>GV: {c.teacherName}</span>
-                            <span>Hạn nộp: {formatDateVN(c.endDate)}</span>
-                            <span>{c.questions.length} câu hỏi</span>
-                            <span>Thời gian: {c.durationMinutes || 20} phút</span>
-                            {c.difficultyFilter && c.difficultyFilter !== 'all' && (
-                              <span className="font-semibold text-amber-700">
-                                Mức độ: {c.difficultyFilter === 'basic' ? 'Cơ bản' : 'Nâng cao'}
-                              </span>
-                            )}
-                          </div>
 
                           {/* Teacher Submission Results Table */}
                           {canManage && showResults && (

@@ -154,7 +154,7 @@ export const StudentNotificationBell: React.FC<StudentNotificationBellProps> = (
       {open && (
         <>
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white border border-slate-200 rounded-2xl shadow-2xl z-50 overflow-hidden">
+          <div className="absolute right-0 mt-2 w-[min(20rem,calc(100vw-1.5rem))] sm:w-96 bg-white border border-slate-200 rounded-2xl shadow-2xl z-50 overflow-hidden">
             <div className="px-4 py-3 bg-sky-700 text-white flex items-center justify-between">
               <div>
                 <p className="text-xs font-extrabold">Thông báo bài tập giáo viên giao</p>
