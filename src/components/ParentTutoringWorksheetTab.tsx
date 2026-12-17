@@ -126,6 +126,7 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
   const [preparedFiles, setPreparedFiles] = useState<PreparedTeacherFile[]>([]);
   const [isPreparingFiles, setIsPreparingFiles] = useState<boolean>(false);
   const [isParsing, setIsParsing] = useState<boolean>(false);
+  const [parsingStage, setParsingStage] = useState<string>('');
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [successBanner, setSuccessBanner] = useState<string | null>(null);
   const [quota, setQuota] = useState(() => getParentScanUsageToday());
@@ -276,6 +277,7 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
     }
 
     setIsParsing(true);
+    setParsingStage('Đang gửi tài liệu lên máy chủ...');
     setUploadError(null);
     setSuccessBanner(null);
 
@@ -285,6 +287,7 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
         subjectHint,
         mode: 'tutoring',
         customTitle: customTitle.trim() || undefined,
+        onStage: (stage) => setParsingStage(stage),
       });
 
       const nextQuota = recordParentScanCall();
@@ -308,6 +311,7 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
       );
     } finally {
       setIsParsing(false);
+      setParsingStage('');
     }
   };
 
@@ -791,7 +795,7 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
                 {isParsing ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Đang đọc & chuẩn hóa phiếu...</span>
+                    <span>{parsingStage || 'Đang đọc & chuẩn hóa phiếu...'}</span>
                   </>
                 ) : (
                   <>

@@ -98,8 +98,10 @@ async function compressImageFile(
         });
         return;
       }
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
       ctx.drawImage(img, 0, 0, w, h);
-      const fullBase64 = canvas.toDataURL('image/jpeg', 0.84);
+      const fullBase64 = canvas.toDataURL('image/jpeg', 0.82);
 
       const tMax = 240;
       const tRatio = Math.min(1, tMax / Math.max(w, h));
@@ -107,7 +109,11 @@ async function compressImageFile(
       tCanvas.width = Math.round(w * tRatio);
       tCanvas.height = Math.round(h * tRatio);
       const tCtx = tCanvas.getContext('2d');
-      tCtx?.drawImage(canvas, 0, 0, tCanvas.width, tCanvas.height);
+      if (tCtx) {
+        tCtx.fillStyle = '#ffffff';
+        tCtx.fillRect(0, 0, tCanvas.width, tCanvas.height);
+        tCtx.drawImage(canvas, 0, 0, tCanvas.width, tCanvas.height);
+      }
       const thumbUrl = tCanvas.toDataURL('image/jpeg', 0.65);
 
       resolve({ fullBase64, mimeType: 'image/jpeg', thumbUrl });
@@ -167,13 +173,23 @@ export async function parseTeacherFileOnServer(params: {
   subjectHint: 'auto' | Subject;
   mode: 'exam' | 'worksheet' | 'tutoring';
   customTitle?: string;
+  onStage?: (stage: string) => void;
 }): Promise<ScannedWorksheet> {
   return parseMultipleFilesOnServer({
     files: [params.prepared],
     subjectHint: params.subjectHint,
     mode: params.mode,
     customTitle: params.customTitle,
+    onStage: params.onStage,
   });
+}
+
+function safeParseJson<T>(rawText: string): T | null {
+  try {
+    return rawText.trim() ? (JSON.parse(rawText.trim()) as T) : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function parseMultipleFilesOnServer(params: {
@@ -181,11 +197,14 @@ export async function parseMultipleFilesOnServer(params: {
   subjectHint: 'auto' | Subject;
   mode: 'exam' | 'worksheet' | 'tutoring';
   customTitle?: string;
+  onStage?: (stage: string) => void;
 }): Promise<ScannedWorksheet> {
   const firstThumb = params.files.find((f) => f.thumbUrl)?.thumbUrl;
   const combinedFileNames = params.files.map((f) => f.fileName).join(', ');
 
-  const res = await fetch('/api/ai/parse-file', {
+  params.onStage?.(`Đang tải ${params.files.length} trang tài liệu lên máy chủ...`);
+
+  const startRes = await fetch('/api/ai/parse-file/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -200,29 +219,102 @@ export async function parseMultipleFilesOnServer(params: {
     }),
   });
 
-  const rawText = await res.text().catch(() => '');
-  let data: { error?: string; worksheet?: ScannedWorksheet } = {};
-  try {
-    data = rawText.trim() ? JSON.parse(rawText.trim()) : {};
-  } catch {
-    data = {};
-  }
+  const startRaw = await startRes.text().catch(() => '');
+  const startData = safeParseJson<{ jobId?: string; error?: string }>(startRaw) || {};
 
-  if (!res.ok || data.error || !data.worksheet) {
-    if (data.error) {
-      throw new Error(data.error);
+  if (!startRes.ok || startData.error || !startData.jobId) {
+    if (startData.error) {
+      throw new Error(startData.error);
     }
-    if (res.status === 504 || res.status === 503) {
+    if (startRes.status === 413) {
+      throw new Error('Dung lượng ảnh/tệp gửi lên quá lớn. Phụ huynh hãy tách bớt trang hoặc chọn ảnh nhẹ hơn nhé!');
+    }
+    if (startRes.status === 502 || startRes.status === 503 || startRes.status === 504) {
       throw new Error(
-        'Máy chủ AI đang bận hoặc xử lý hơi lâu. Phụ huynh vui lòng chờ 10 giây rồi bấm chuẩn hóa lại nhé!'
+        'Máy chủ AI đang bận tạm thời. Phụ huynh vui lòng chờ 10 giây rồi bấm chuẩn hóa lại nhé!'
       );
     }
-    throw new Error('Không thể phân tích file tài liệu. Vui lòng thử lại.');
+    throw new Error('Không thể khởi tạo phân tích file tài liệu. Vui lòng thử lại.');
   }
 
-  return {
-    ...data.worksheet,
-    sourceFileName: data.worksheet.sourceFileName || combinedFileNames,
-    imageThumbnail: firstThumb,
-  };
+  const jobId = startData.jobId;
+  const maxWaitMs = 180_000;
+  const pollIntervalMs = 1_400;
+  const startedAt = Date.now();
+  let consecutiveFailures = 0;
+
+  while (Date.now() - startedAt < maxWaitMs) {
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+
+    try {
+      const statusRes = await fetch(`/api/ai/parse-file/status/${encodeURIComponent(jobId)}`, {
+        method: 'GET',
+        cache: 'no-store',
+      });
+
+      const statusRaw = await statusRes.text().catch(() => '');
+      const statusData = safeParseJson<{
+        status?: 'processing' | 'done' | 'error';
+        stage?: string;
+        worksheet?: ScannedWorksheet;
+        error?: string;
+      }>(statusRaw);
+
+      if (statusRes.status === 404) {
+        throw new Error(
+          statusData?.error ||
+            'Phiên phân tích không tồn tại hoặc máy chủ vừa khởi động lại. Vui lòng bấm chuẩn hóa lại nhé!'
+        );
+      }
+
+      if (!statusRes.ok || !statusData) {
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= 5) {
+          throw new Error(
+            'Máy chủ AI đang bận hoặc kết nối bị gián đoạn. Phụ huynh vui lòng thử lại nhé!'
+          );
+        }
+        continue;
+      }
+
+      consecutiveFailures = 0;
+
+      if (statusData.stage) {
+        params.onStage?.(statusData.stage);
+      }
+
+      if (statusData.status === 'done' && statusData.worksheet) {
+        return {
+          ...statusData.worksheet,
+          sourceFileName: statusData.worksheet.sourceFileName || combinedFileNames,
+          imageThumbnail: firstThumb,
+        };
+      }
+
+      if (statusData.status === 'error') {
+        throw new Error(
+          statusData.error || 'Không thể phân tích file tài liệu lúc này. Vui lòng thử lại!'
+        );
+      }
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        !err.message.includes('Failed to fetch') &&
+        !err.message.includes('NetworkError') &&
+        !err.message.includes('Load failed')
+      ) {
+        throw err;
+      }
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= 5) {
+        throw new Error(
+          'Mất kết nối mạng khi chờ AI đọc phiếu. Phụ huynh kiểm tra mạng và bấm thử lại nhé!'
+        );
+      }
+    }
+  }
+
+  throw new Error(
+    'Phiếu bài tập quá dài hoặc máy chủ AI đang xử lý chậm. Phụ huynh hãy thử lại hoặc tách bớt trang nhé!'
+  );
 }
