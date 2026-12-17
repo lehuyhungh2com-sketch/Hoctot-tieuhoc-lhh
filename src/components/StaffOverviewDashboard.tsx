@@ -65,7 +65,10 @@ export const StaffOverviewDashboard: React.FC<StaffOverviewDashboardProps> = ({
       setClasses(clList);
 
       const cList: ContestItem[] = [];
-      cSnap.forEach((d) => cList.push({ id: d.id, ...(d.data() as Omit<ContestItem, 'id'>) }));
+      cSnap.forEach((d) => {
+        const item = { id: d.id, ...(d.data() as Omit<ContestItem, 'id'>) };
+        if (!item.isTemplate) cList.push(item);
+      });
       setContests(cList);
 
       const aList: AttemptRecord[] = [];

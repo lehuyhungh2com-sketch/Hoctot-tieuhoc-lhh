@@ -1,8 +1,31 @@
-import React, { useState } from 'react';
-import { CheckCircle2, Eye, HelpCircle, Lightbulb, Lock, RefreshCw, RotateCcw, Volume2, XCircle, Loader2, Sparkles } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  Headphones,
+  HelpCircle,
+  Lightbulb,
+  Lock,
+  Mic,
+  MicOff,
+  RefreshCw,
+  RotateCcw,
+  Volume2,
+  XCircle,
+  Loader2,
+  Sparkles,
+} from 'lucide-react';
 import { Question, Subject } from '../types';
 import { MathVisual } from './MathVisual';
-import { speakEnglish } from '../utils/speech';
+import {
+  PronunciationEvaluation,
+  buildPronunciationTarget,
+  extractSpeakableEnglish,
+  isSpeechRecognitionSupported,
+  speakEnglish,
+  startEnglishSpeechCheck,
+} from '../utils/speech';
 import {
   canUseStudentAi,
   getCachedAiHint,
@@ -82,6 +105,14 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
   const [apiError, setApiError] = useState<string | null>(null);
   const [loadingSimilar, setLoadingSimilar] = useState(false);
   const [similarQuestions, setSimilarQuestions] = useState<Question[]>([]);
+
+  // English Listening & Speaking (0 API cost via Web Speech API)
+  const [listeningHidePrompt, setListeningHidePrompt] = useState(false);
+  const [isRecordingSpeech, setIsRecordingSpeech] = useState(false);
+  const [speechEval, setSpeechEval] = useState<PronunciationEvaluation | null>(null);
+  const [speechMicError, setSpeechMicError] = useState<string | null>(null);
+  const stopMicRef = useRef<(() => void) | null>(null);
+  const micSupported = React.useMemo(() => isSpeechRecognitionSupported(), []);
 
   // Stable randomized right items for matching
   const shuffledRights = React.useMemo(() => {
@@ -453,7 +484,29 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
     }
   };
 
-  const speechSource = question.speakText || question.prompt;
+  const speechSource =
+    question.subject === 'english' ? extractSpeakableEnglish(question) : question.speakText || question.prompt;
+  const pronunciationTarget =
+    question.subject === 'english' ? buildPronunciationTarget(question) : speechSource;
+
+  const handleTogglePronunciationMic = () => {
+    setSpeechMicError(null);
+    if (isRecordingSpeech) {
+      stopMicRef.current?.();
+      stopMicRef.current = null;
+      setIsRecordingSpeech(false);
+      return;
+    }
+    stopMicRef.current = startEnglishSpeechCheck(pronunciationTarget, {
+      onStart: () => setIsRecordingSpeech(true),
+      onResult: (evaluation) => setSpeechEval(evaluation),
+      onError: (msg) => setSpeechMicError(msg),
+      onEnd: () => {
+        setIsRecordingSpeech(false);
+        stopMicRef.current = null;
+      },
+    });
+  };
 
   return (
     <div
@@ -566,28 +619,108 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
         </div>
       )}
 
-      {/* Question Prompt + English Speech Controls */}
+      {/* Question Prompt + English Listening & Speaking Controls */}
       <div className="mb-4">
-        <p className="text-lg md:text-[19px] font-semibold text-slate-900 leading-relaxed">{question.prompt}</p>
+        {question.subject === 'english' && listeningHidePrompt && resultState.status !== 'correct' ? (
+          <div className="p-4 rounded-xl bg-indigo-50/80 border border-indigo-200 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-sm font-semibold text-indigo-950">
+              <Headphones className="w-5 h-5 text-indigo-600 shrink-0" />
+              <span>Chế độ Luyện nghe đang bật — hãy bấm nghe tiếng Anh để trả lời câu hỏi nhé!</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setListeningHidePrompt(false)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-indigo-800 bg-white border border-indigo-300 rounded-lg hover:bg-indigo-100 cursor-pointer"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>Hiện chữ đề bài</span>
+            </button>
+          </div>
+        ) : (
+          <p className="text-lg md:text-[19px] font-semibold text-slate-900 leading-relaxed">{question.prompt}</p>
+        )}
 
         {question.subject === 'english' && (
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => speakEnglish(speechSource, 'normal')}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-sky-800 bg-sky-50 border border-sky-200 rounded-xl hover:bg-sky-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Volume2 className="w-4 h-4" />
-              Đọc bình thường
-            </button>
-            <button
-              type="button"
-              onClick={() => speakEnglish(speechSource, 'slow')}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-xl hover:bg-amber-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Volume2 className="w-4 h-4" />
-              Đọc chậm rõ từng từ
-            </button>
+          <div className="mt-3 space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => speakEnglish(speechSource, 'normal')}
+                className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium text-sky-800 bg-sky-50 border border-sky-200 rounded-xl hover:bg-sky-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Volume2 className="w-4 h-4" />
+                Đọc bình thường
+              </button>
+              <button
+                type="button"
+                onClick={() => speakEnglish(speechSource, 'slow')}
+                className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-xl hover:bg-amber-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Volume2 className="w-4 h-4" />
+                Đọc chậm rõ từng từ
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !listeningHidePrompt;
+                  setListeningHidePrompt(next);
+                  if (next) speakEnglish(speechSource, 'normal');
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-medium rounded-xl border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  listeningHidePrompt
+                    ? 'bg-indigo-600 text-white border-indigo-700'
+                    : 'bg-indigo-50 text-indigo-900 border-indigo-200 hover:bg-indigo-100'
+                }`}
+              >
+                {listeningHidePrompt ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
+                <span>{listeningHidePrompt ? 'Hiện lại chữ' : 'Luyện nghe (Ẩn chữ)'}</span>
+              </button>
+              {micSupported && (
+                <button
+                  type="button"
+                  onClick={handleTogglePronunciationMic}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-xl border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    isRecordingSpeech
+                      ? 'bg-rose-600 text-white border-rose-700 animate-pulse'
+                      : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
+                  }`}
+                >
+                  {isRecordingSpeech ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                  <span>{isRecordingSpeech ? 'Đang nghe con đọc...' : 'Luyện đọc (Mic)'}</span>
+                </button>
+              )}
+            </div>
+
+            {speechMicError && (
+              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
+                {speechMicError}
+              </div>
+            )}
+
+            {speechEval && (
+              <div
+                className={`p-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                  speechEval.level === 'great'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : speechEval.level === 'good'
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-rose-50 border-rose-200 text-rose-900'
+                }`}
+              >
+                <div className="space-y-0.5">
+                  <p>
+                    Con vừa đọc: <strong>&ldquo;{speechEval.spokenText}&rdquo;</strong>
+                    <span className="text-slate-500 ml-1.5">
+                      (Câu mẫu: {pronunciationTarget})
+                    </span>
+                  </p>
+                  <p className="font-medium">{speechEval.feedback}</p>
+                </div>
+                <span className="px-2.5 py-1 rounded-lg bg-white font-extrabold font-mono text-xs border border-current/20 shrink-0">
+                  {speechEval.score}% chuẩn
+                </span>
+              </div>
+            )}
           </div>
         )}
       </div>

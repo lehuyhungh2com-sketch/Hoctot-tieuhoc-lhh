@@ -221,7 +221,8 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
 
       const contestList: ContestItem[] = [];
       contestsSnap.forEach((docSnap) => {
-        contestList.push({ id: docSnap.id, ...(docSnap.data() as Omit<ContestItem, 'id'>) });
+        const item = { id: docSnap.id, ...(docSnap.data() as Omit<ContestItem, 'id'>) };
+        if (!item.isTemplate) contestList.push(item);
       });
       contestList.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
       setContests(contestList);

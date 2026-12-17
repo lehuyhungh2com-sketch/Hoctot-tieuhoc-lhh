@@ -11,6 +11,7 @@ import {
   Lock,
   RotateCcw,
   Send,
+  Shuffle,
   Sparkles,
   Star,
   Trophy,
@@ -26,12 +27,14 @@ import {
   getAnswerReviewModeShortLabel,
   getExamTypeShortLabel,
   isContestDeadlinePassed,
+  prepareShuffledContestQuestions,
 } from '../utils/contestHelpers';
 import { launchConfettiBurst, playVictoryFanfare } from '../utils/celebration';
 
 interface ContestTakeModalProps {
   contest: ContestItem | null;
   currentUser: UserAccount | null;
+  existingSubmissions?: ContestSubmissionRecord[];
   onClose: () => void;
   onSubmissionSaved?: (record: ContestSubmissionRecord, starsEarned: number) => void;
 }
@@ -39,6 +42,7 @@ interface ContestTakeModalProps {
 export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
   contest,
   currentUser,
+  existingSubmissions = [],
   onClose,
   onSubmissionSaved,
 }) => {
@@ -49,13 +53,37 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
   const [submitted, setSubmitted] = useState(false);
   const [saving, setSaving] = useState(false);
   const [staffShowFullAnswers, setStaffShowFullAnswers] = useState(false);
+  const [shuffleSeed, setShuffleSeed] = useState(0);
+  const [localAttemptOffset, setLocalAttemptOffset] = useState(0);
   const [resultSummary, setResultSummary] = useState<{
     correctCount: number;
     total: number;
     score10: number;
     starsEarned: number;
     timeSpentSeconds: number;
+    attemptNumber: number;
   } | null>(null);
+
+  const shouldShuffleQuestions = contest?.shuffleQuestions !== false;
+  const shouldShuffleOptions = contest?.shuffleOptions !== false;
+
+  const preparedQuestions = useMemo(() => {
+    if (!contest?.questions) return [];
+    return prepareShuffledContestQuestions(
+      contest.questions,
+      shouldShuffleQuestions,
+      shouldShuffleOptions
+    );
+  }, [contest?.id, shuffleSeed, shouldShuffleQuestions, shouldShuffleOptions]);
+
+  const priorAttemptsCount = useMemo(() => {
+    if (!contest || !currentUser || currentUser.role !== 'student') return 0;
+    return existingSubmissions.filter(
+      (s) => s.contestId === contest.id && s.userId === currentUser.uid
+    ).length;
+  }, [contest?.id, currentUser?.uid, currentUser?.role, existingSubmissions]);
+
+  const currentAttemptNumber = Math.max(1, priorAttemptsCount + 1 + localAttemptOffset);
 
   useEffect(() => {
     if (!contest) return;
@@ -65,6 +93,8 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
     setSubmitted(false);
     setStaffShowFullAnswers(false);
     setResultSummary(null);
+    setLocalAttemptOffset(0);
+    setShuffleSeed((s) => s + 1);
   }, [contest?.id]);
 
   // Countdown timer while taking exam
@@ -80,7 +110,7 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [contest?.id, submitted]);
+  }, [contest?.id, submitted, shuffleSeed]);
 
   // Auto-submit if time runs out
   useEffect(() => {
@@ -90,13 +120,12 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
   }, [secondsLeft, contest, submitted]);
 
   const answeredCount = useMemo(() => {
-    if (!contest) return 0;
-    return contest.questions.filter((q) => (answers[q.id] || '').trim().length > 0).length;
-  }, [contest, answers]);
+    return preparedQuestions.filter((q) => (answers[q.id] || '').trim().length > 0).length;
+  }, [preparedQuestions, answers]);
 
   if (!contest) return null;
 
-  const questions = contest.questions || [];
+  const questions = preparedQuestions;
   const activeQ = questions[currentIdx];
 
   const effectiveReviewMode = contest.answerReviewMode || 'hints_only';
@@ -117,6 +146,7 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
     setSubmitted(false);
     setResultSummary(null);
     setStaffShowFullAnswers(false);
+    setShuffleSeed((s) => s + 1);
   };
 
   const formatTimer = (sec: number) => {
@@ -143,12 +173,15 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
     const starsEarned = ratio >= 0.9 ? 30 : ratio >= 0.75 ? 20 : ratio >= 0.5 ? 12 : 6;
     const timeSpentSeconds = Math.max(1, durationSeconds - secondsLeft);
 
+    const attemptNumber = currentAttemptNumber;
+
     setResultSummary({
       correctCount,
       total,
       score10,
       starsEarned,
       timeSpentSeconds,
+      attemptNumber,
     });
     setSubmitted(true);
 
@@ -172,6 +205,7 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
         total,
         starsEarned,
         timeSpentSeconds,
+        attemptNumber,
         submittedAt: new Date().toISOString(),
       };
 
@@ -186,6 +220,7 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
         onSubmissionSaved?.({ id: docRef.id, ...payload }, starsEarned);
       } catch {
         // Keep local result visible even if offline
+        setLocalAttemptOffset((n) => n + 1);
       }
     }
 
@@ -243,6 +278,17 @@ export const ContestTakeModal: React.FC<ContestTakeModalProps> = ({
               <span className="px-2 py-0.5 rounded bg-white/20 text-[11px] font-bold">
                 {getExamTypeShortLabel(contest.examType)}
               </span>
+              {(shouldShuffleQuestions || shouldShuffleOptions) && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/30 text-[11px] font-bold text-white">
+                  <Shuffle className="w-3 h-3" />
+                  Đề đã xáo trộn
+                </span>
+              )}
+              {currentUser?.role === 'student' && (
+                <span className="px-2 py-0.5 rounded bg-amber-400/25 text-[11px] font-bold text-amber-100">
+                  Lần làm #{submitted && resultSummary ? resultSummary.attemptNumber : currentAttemptNumber}
+                </span>
+              )}
               {contest.scopeLabel && (
                 <span className="text-[11px] text-sky-100 truncate max-w-xs">
                   {contest.scopeLabel}

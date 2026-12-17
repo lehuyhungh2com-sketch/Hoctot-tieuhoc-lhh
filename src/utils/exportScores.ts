@@ -1,6 +1,6 @@
 import { ContestItem, ContestSubmissionRecord, UserAccount } from '../types';
 import { formatDateVN } from './authHelpers';
-import { getSubjectDisplayName } from './contestHelpers';
+import { getSubjectDisplayName, summarizeStudentContestSubmissions, StudentContestSummary } from './contestHelpers';
 
 function escapeCsvCell(value: unknown): string {
   const str = String(value ?? '').replace(/\r?\n/g, ' ');
@@ -38,21 +38,18 @@ function sanitizeFileSlug(text: string): string {
 }
 
 /**
- * Export full score sheet (both submitted and missing students) for a contest as Excel-ready CSV.
+ * Export full score sheet (both submitted and missing students) for a contest as Excel-ready CSV,
+ * including attempt count, first-attempt score, and best score.
  */
 export function exportContestScoresToCsv(
   contest: ContestItem,
   assignedStudents: UserAccount[],
   submissions: ContestSubmissionRecord[]
 ): void {
-  const contestSubs = submissions.filter((s) => s.contestId === contest.id);
-  // Keep best submission per student
-  const bestByUid = new Map<string, ContestSubmissionRecord>();
-  for (const sub of contestSubs) {
-    const existing = bestByUid.get(sub.userId);
-    if (!existing || sub.score > existing.score) {
-      bestByUid.set(sub.userId, sub);
-    }
+  const summaries = summarizeStudentContestSubmissions(submissions, contest.id);
+  const summaryByUid = new Map<string, StudentContestSummary>();
+  for (const s of summaries) {
+    summaryByUid.set(s.userId, s);
   }
 
   const rows: unknown[][] = [
@@ -69,12 +66,14 @@ export function exportContestScoresToCsv(
       'Họ và tên học sinh',
       'Lớp',
       'Trạng thái',
-      'Số câu đúng',
+      'Số lần thi',
+      'Điểm lần đầu (/10)',
+      'Điểm cao nhất (/10)',
+      'Số câu đúng (tốt nhất)',
       'Tổng số câu',
-      'Điểm (hệ 10)',
       'Sao thưởng',
-      'Thời gian làm',
-      'Thời điểm nộp',
+      'Thời gian làm (tốt nhất)',
+      'Thời điểm nộp gần nhất',
     ],
   ];
 
@@ -86,41 +85,52 @@ export function exportContestScoresToCsv(
     seenUids.add(st.uid);
     orderedList.push({ uid: st.uid, name: st.name, className: st.className || '' });
   }
-  for (const sub of bestByUid.values()) {
-    if (!seenUids.has(sub.userId)) {
-      seenUids.add(sub.userId);
-      orderedList.push({ uid: sub.userId, name: sub.studentName, className: sub.className || '' });
+  for (const sum of summaries) {
+    if (!seenUids.has(sum.userId)) {
+      seenUids.add(sum.userId);
+      orderedList.push({ uid: sum.userId, name: sum.studentName, className: sum.className || '' });
     }
   }
 
-  // Sort: submitted highest score first, then missing students alphabetically
+  // Sort: submitted highest best-score first, then missing students alphabetically
   orderedList.sort((a, b) => {
-    const subA = bestByUid.get(a.uid);
-    const subB = bestByUid.get(b.uid);
-    if (subA && !subB) return -1;
-    if (!subA && subB) return 1;
-    if (subA && subB) return subB.score - subA.score;
+    const sumA = summaryByUid.get(a.uid);
+    const sumB = summaryByUid.get(b.uid);
+    if (sumA && !sumB) return -1;
+    if (!sumA && sumB) return 1;
+    if (sumA && sumB) {
+      return (
+        sumB.bestSubmission.score / Math.max(1, sumB.bestSubmission.total) -
+        sumA.bestSubmission.score / Math.max(1, sumA.bestSubmission.total)
+      );
+    }
     return a.name.localeCompare(b.name, 'vi');
   });
 
   orderedList.forEach((student, idx) => {
-    const sub = bestByUid.get(student.uid);
-    if (sub) {
-      const score10 = ((sub.score / Math.max(1, sub.total)) * 10).toFixed(1);
-      const mins = Math.floor((sub.timeSpentSeconds || 0) / 60);
-      const secs = (sub.timeSpentSeconds || 0) % 60;
-      const submittedTime = sub.submittedAt
-        ? new Date(sub.submittedAt).toLocaleString('vi-VN')
+    const sum = summaryByUid.get(student.uid);
+    if (sum) {
+      const best = sum.bestSubmission;
+      const first = sum.firstSubmission;
+      const latest = sum.latestSubmission;
+      const firstScore10 = ((first.score / Math.max(1, first.total)) * 10).toFixed(1);
+      const bestScore10 = ((best.score / Math.max(1, best.total)) * 10).toFixed(1);
+      const mins = Math.floor((best.timeSpentSeconds || 0) / 60);
+      const secs = (best.timeSpentSeconds || 0) % 60;
+      const submittedTime = latest.submittedAt
+        ? new Date(latest.submittedAt).toLocaleString('vi-VN')
         : '';
       rows.push([
         idx + 1,
         student.name,
         student.className || '—',
         'Đã nộp bài',
-        sub.score,
-        sub.total,
-        score10,
-        sub.starsEarned ?? 0,
+        sum.attemptCount,
+        firstScore10,
+        bestScore10,
+        best.score,
+        best.total,
+        best.starsEarned ?? 0,
         `${mins}p ${secs}s`,
         submittedTime,
       ]);
@@ -130,9 +140,11 @@ export function exportContestScoresToCsv(
         student.name,
         student.className || '—',
         'Chưa nộp',
+        0,
+        '',
+        '',
         '',
         contest.questions.length,
-        '',
         '',
         '',
         '',

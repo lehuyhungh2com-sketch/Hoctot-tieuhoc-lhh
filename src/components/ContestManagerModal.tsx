@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
+  Bookmark,
+  BookmarkPlus,
   BookOpen,
   Calendar,
   Check,
@@ -12,6 +14,7 @@ import {
   FileSpreadsheet,
   FileText,
   FileUp,
+  FolderArchive,
   ListPlus,
   Lock,
   MessageSquareShare,
@@ -23,7 +26,9 @@ import {
   Search,
   Shield,
   ShieldCheck,
+  Shuffle,
   Sparkles,
+  Trash2,
   Unlock,
   UserCheck,
   UserMinus,
@@ -36,6 +41,7 @@ import {
   arrayRemove,
   arrayUnion,
   collection,
+  deleteDoc,
   doc,
   getDocs,
   setDoc,
@@ -76,6 +82,7 @@ import {
   getDeadlineBadgeInfo,
   getExamTypeShortLabel,
   getLessonsForExamScope,
+  summarizeStudentContestSubmissions,
 } from '../utils/contestHelpers';
 import { syncPublicContestAnnouncement } from '../utils/announcementSync';
 import { exportClassSummaryToCsv, exportContestScoresToCsv } from '../utils/exportScores';
@@ -145,6 +152,11 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
   const [importedSourceFiles, setImportedSourceFiles] = useState<string[]>([]);
   const [answerReviewMode, setAnswerReviewMode] = useState<ContestAnswerReviewMode>('hints_only');
   const [revealAnswersAfterDeadline, setRevealAnswersAfterDeadline] = useState<boolean>(true);
+  const [shuffleQuestions, setShuffleQuestions] = useState<boolean>(true);
+  const [shuffleOptions, setShuffleOptions] = useState<boolean>(true);
+  const [showTemplateLibrary, setShowTemplateLibrary] = useState<boolean>(false);
+  const [savingTemplate, setSavingTemplate] = useState<boolean>(false);
+  const [expandedAttemptStudentKey, setExpandedAttemptStudentKey] = useState<string | null>(null);
   const [zaloModalState, setZaloModalState] = useState<{
     contest: ContestItem;
     mode: ZaloTemplateMode;
@@ -158,6 +170,8 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
   const [editDuration, setEditDuration] = useState(20);
   const [editReviewMode, setEditReviewMode] = useState<ContestAnswerReviewMode>('hints_only');
   const [editRevealAfterDeadline, setEditRevealAfterDeadline] = useState(true);
+  const [editShuffleQuestions, setEditShuffleQuestions] = useState(true);
+  const [editShuffleOptions, setEditShuffleOptions] = useState(true);
   const [contestActionBusyId, setContestActionBusyId] = useState<string | null>(null);
   const [reportStudent, setReportStudent] = useState<UserAccount | null>(null);
 
@@ -893,6 +907,9 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
         answerReviewMode,
         revealAnswersAfterDeadline:
           answerReviewMode === 'full_after_submit' ? false : revealAnswersAfterDeadline,
+        shuffleQuestions,
+        shuffleOptions,
+        isTemplate: false,
         teacherId: currentUser.uid,
         teacherName: currentUser.name,
         assignTargetType,
@@ -940,6 +957,8 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
     setEditDuration(contest.durationMinutes || 20);
     setEditReviewMode(contest.answerReviewMode || 'hints_only');
     setEditRevealAfterDeadline(Boolean(contest.revealAnswersAfterDeadline));
+    setEditShuffleQuestions(contest.shuffleQuestions !== false);
+    setEditShuffleOptions(contest.shuffleOptions !== false);
   };
 
   const handleSaveEditedContest = async (e: React.FormEvent, contest: ContestItem) => {
@@ -954,6 +973,8 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
         durationMinutes: editDuration,
         answerReviewMode: editReviewMode,
         revealAnswersAfterDeadline: editRevealAfterDeadline,
+        shuffleQuestions: editShuffleQuestions,
+        shuffleOptions: editShuffleOptions,
       };
       await updateDoc(doc(db, 'contests', contest.id), updates);
       const updatedContest: ContestItem = { ...contest, ...updates };
@@ -1002,6 +1023,7 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
         teacherId: currentUser.uid,
         teacherName: currentUser.name,
         isLocked: false,
+        isTemplate: false,
         startDate: new Date().toISOString().slice(0, 10),
         endDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
         participantsCount: 0,
@@ -1023,8 +1045,169 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
     }
   };
 
-  // Strict authorization scoping for students (class, group, individual, or all)
-  const filteredContests = contests.filter((c) => canStudentAccessContest(c, currentUser));
+  const handleSaveContestAsTemplate = async (sourceContest: ContestItem) => {
+    if (!currentUser) return;
+    setContestActionBusyId(sourceContest.id);
+    setNotice(null);
+    try {
+      const cleanQuestions = JSON.parse(JSON.stringify(sourceContest.questions || [])) as Question[];
+      const templatePayload: Omit<ContestItem, 'id'> = {
+        title: sourceContest.title,
+        subject: sourceContest.subject,
+        examType: 'from_file',
+        scopeLabel: sourceContest.scopeLabel || `Đề mẫu (${cleanQuestions.length} câu)`,
+        ...(sourceContest.sourceFileName ? { sourceFileName: sourceContest.sourceFileName } : {}),
+        difficultyFilter: sourceContest.difficultyFilter || 'all',
+        durationMinutes: sourceContest.durationMinutes || 20,
+        answerReviewMode: sourceContest.answerReviewMode || 'hints_only',
+        revealAnswersAfterDeadline: Boolean(sourceContest.revealAnswersAfterDeadline),
+        shuffleQuestions: sourceContest.shuffleQuestions !== false,
+        shuffleOptions: sourceContest.shuffleOptions !== false,
+        isTemplate: true,
+        teacherId: currentUser.uid,
+        teacherName: currentUser.name,
+        assignTargetType: 'class',
+        classId: 'template',
+        className: 'Kho đề mẫu',
+        assignedStudentIds: [],
+        assignedStudentNames: [],
+        startDate: new Date().toISOString().slice(0, 10),
+        endDate: new Date().toISOString().slice(0, 10),
+        questions: cleanQuestions,
+        participantsCount: 0,
+        createdAt: new Date().toISOString(),
+      };
+      const docRef = await addDoc(collection(db, 'contests'), templatePayload);
+      const createdTemplate: ContestItem = { id: docRef.id, ...templatePayload };
+      setContests((prev) => [createdTemplate, ...prev]);
+      setShowTemplateLibrary(true);
+      setNotice({
+        type: 'ok',
+        text: `Đã lưu "${sourceContest.title}" vào Kho đề mẫu của cô (${cleanQuestions.length} câu). Cô có thể tái sử dụng để giao cho các lớp khác bất cứ lúc nào mà không tốn lượt AI!`,
+      });
+    } catch (err) {
+      setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
+    } finally {
+      setContestActionBusyId(null);
+    }
+  };
+
+  const handleSaveDraftAsTemplate = async () => {
+    if (!currentUser) return;
+    setNotice(null);
+    let pickedQuestions: Question[] = [];
+    let resolvedScopeLabel = examScopePreview.scopeLabel;
+
+    if (examType === 'from_file') {
+      if (importedQuestions.length === 0) {
+        setNotice({
+          type: 'err',
+          text: 'Chưa có câu hỏi nào để lưu mẫu. Hãy tải file và tách câu hỏi trước nhé.',
+        });
+        return;
+      }
+      pickedQuestions = JSON.parse(JSON.stringify(importedQuestions)) as Question[];
+      resolvedScopeLabel =
+        importedSourceFiles.length > 0
+          ? `Đề mẫu từ file: ${importedSourceFiles.join(', ')}`
+          : 'Đề mẫu tạo từ file của cô';
+    } else {
+      pickedQuestions = buildExamQuestionPool(
+        examScopePreview.matchedLessons,
+        difficultyFilter,
+        questionCount
+      );
+      if (pickedQuestions.length === 0) {
+        setNotice({ type: 'err', text: 'Chưa chọn phạm vi bài học có câu hỏi để lưu mẫu.' });
+        return;
+      }
+    }
+
+    const titleToSave =
+      contestTitle.trim() || `Đề mẫu ${contestSubject === 'math' ? 'Toán 4' : contestSubject === 'vietnamese' ? 'Tiếng Việt 4' : 'Tiếng Anh 4'} (${pickedQuestions.length} câu)`;
+
+    setSavingTemplate(true);
+    try {
+      const templatePayload: Omit<ContestItem, 'id'> = {
+        title: titleToSave,
+        subject: contestSubject,
+        examType: 'from_file',
+        scopeLabel: resolvedScopeLabel,
+        ...(importedSourceFiles.length > 0 ? { sourceFileName: importedSourceFiles.join(', ') } : {}),
+        difficultyFilter: 'all',
+        durationMinutes,
+        answerReviewMode,
+        revealAnswersAfterDeadline,
+        shuffleQuestions,
+        shuffleOptions,
+        isTemplate: true,
+        teacherId: currentUser.uid,
+        teacherName: currentUser.name,
+        assignTargetType: 'class',
+        classId: 'template',
+        className: 'Kho đề mẫu',
+        assignedStudentIds: [],
+        assignedStudentNames: [],
+        startDate: new Date().toISOString().slice(0, 10),
+        endDate: new Date().toISOString().slice(0, 10),
+        questions: pickedQuestions,
+        participantsCount: 0,
+        createdAt: new Date().toISOString(),
+      };
+      const docRef = await addDoc(collection(db, 'contests'), templatePayload);
+      const created: ContestItem = { id: docRef.id, ...templatePayload };
+      setContests((prev) => [created, ...prev]);
+      setShowTemplateLibrary(true);
+      setNotice({
+        type: 'ok',
+        text: `Đã lưu "${titleToSave}" (${pickedQuestions.length} câu) vào Kho đề mẫu! Cô vẫn có thể bấm "Khởi Tạo & Phát Đề Thi Ngay" để giao luôn cho lớp.`,
+      });
+    } catch (err) {
+      setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
+
+  const handleUseTemplateToAssign = (tpl: ContestItem) => {
+    setContestSubject(tpl.subject);
+    setContestTitle(tpl.title);
+    setExamType('from_file');
+    setImportedQuestions(JSON.parse(JSON.stringify(tpl.questions || [])) as Question[]);
+    setImportedSourceFiles(tpl.sourceFileName ? [tpl.sourceFileName] : [`Kho đề mẫu: ${tpl.title}`]);
+    setDurationMinutes(tpl.durationMinutes || 20);
+    setAnswerReviewMode(tpl.answerReviewMode || 'hints_only');
+    setRevealAnswersAfterDeadline(tpl.revealAnswersAfterDeadline !== false);
+    setShuffleQuestions(tpl.shuffleQuestions !== false);
+    setShuffleOptions(tpl.shuffleOptions !== false);
+    setCreatingContest(true);
+    setNotice({
+      type: 'ok',
+      text: `Đã nạp đề mẫu "${tpl.title}" (${tpl.questions.length} câu). Thầy/cô chỉ cần chọn lớp / nhóm học sinh và hạn nộp rồi bấm "Khởi Tạo & Phát Đề Thi Ngay"!`,
+    });
+  };
+
+  const handleDeleteTemplate = async (tpl: ContestItem) => {
+    setContestActionBusyId(tpl.id);
+    setNotice(null);
+    try {
+      await deleteDoc(doc(db, 'contests', tpl.id));
+      setContests((prev) => prev.filter((item) => item.id !== tpl.id));
+      setNotice({ type: 'ok', text: `Đã xóa đề mẫu "${tpl.title}" khỏi Kho đề mẫu.` });
+    } catch (err) {
+      setNotice({ type: 'err', text: formatFirebaseAuthError(err) });
+    } finally {
+      setContestActionBusyId(null);
+    }
+  };
+
+  // Strict authorization scoping for students (class, group, individual, or all) & exclude saved templates
+  const filteredContests = contests.filter((c) => !c.isTemplate && canStudentAccessContest(c, currentUser));
+  const savedTemplates = contests.filter(
+    (c) =>
+      Boolean(c.isTemplate) &&
+      (isAdmin || !currentUser || c.teacherId === currentUser.uid)
+  );
 
   if (!visible) return null;
 
@@ -1920,6 +2103,18 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                       )}
                       <button
                         type="button"
+                        onClick={() => setShowTemplateLibrary((v) => !v)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl border cursor-pointer ${
+                          showTemplateLibrary
+                            ? 'bg-amber-600 text-white border-amber-700'
+                            : 'text-amber-900 bg-amber-50 hover:bg-amber-100 border-amber-300'
+                        }`}
+                      >
+                        <FolderArchive className="w-4 h-4" />
+                        <span>Kho đề mẫu ({savedTemplates.length})</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => {
                           setExamType('from_file');
                           setCreatingContest(true);
@@ -2302,6 +2497,34 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                         )}
                       </div>
 
+                      {/* Anti-Cheat Shuffling Options */}
+                      <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-2">
+                        <label className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                          <Shuffle className="w-4 h-4 text-emerald-600" />
+                          <span>Trộn đề tự động khi học sinh vào thi (Mỗi em &amp; mỗi lần thi lại một mã đề khác nhau)</span>
+                        </label>
+                        <div className="flex flex-wrap items-center gap-5 pt-0.5">
+                          <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={shuffleQuestions}
+                              onChange={(e) => setShuffleQuestions(e.target.checked)}
+                              className="rounded border-slate-300 text-emerald-600"
+                            />
+                            <span>Trộn thứ tự câu hỏi</span>
+                          </label>
+                          <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={shuffleOptions}
+                              onChange={(e) => setShuffleOptions(e.target.checked)}
+                              className="rounded border-slate-300 text-emerald-600"
+                            />
+                            <span>Trộn thứ tự đáp án A / B / C / D</span>
+                          </label>
+                        </div>
+                      </div>
+
                       {/* Step 4: Flexible Assignment Target (Class / Student Group / Individual / All) */}
                       <div className="space-y-2.5">
                         <label className="block text-xs font-bold text-slate-700">
@@ -2453,7 +2676,17 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                         )}
                       </div>
 
-                      <div className="flex justify-end pt-2 border-t border-sky-200">
+                      <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-sky-200">
+                        <button
+                          type="button"
+                          disabled={savingTemplate}
+                          onClick={handleSaveDraftAsTemplate}
+                          className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-xl cursor-pointer disabled:opacity-50"
+                          title="Lưu bộ câu hỏi này vào Kho đề mẫu để dùng lại cho các lớp khác mà không tốn lượt AI"
+                        >
+                          <BookmarkPlus className="w-4 h-4" />
+                          <span>{savingTemplate ? 'Đang lưu mẫu...' : 'Lưu vào Kho đề mẫu'}</span>
+                        </button>
                         <button
                           type="submit"
                           className="px-6 py-2.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl cursor-pointer shadow-xs"
@@ -2462,6 +2695,88 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                         </button>
                       </div>
                     </form>
+                  )}
+
+                  {/* Reusable Teacher Template Library Drawer */}
+                  {showTemplateLibrary && (
+                    <div className="mt-3 pt-4 border-t border-sky-200 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h4 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                            <FolderArchive className="w-4 h-4 text-amber-600" />
+                            <span>Kho đề mẫu tái sử dụng ({savedTemplates.length} đề)</span>
+                          </h4>
+                          <p className="text-xs text-slate-600">
+                            Lưu sẵn các đề thi đã tách từ Word/PDF/Ảnh hoặc đề hay của cô để giao lại cho nhiều lớp khác với 1 cú bấm (0 lượt AI). Học sinh không nhìn thấy kho này.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowTemplateLibrary(false)}
+                          className="text-xs font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                        >
+                          Thu gọn
+                        </button>
+                      </div>
+
+                      {savedTemplates.length === 0 ? (
+                        <div className="p-4 bg-white border border-dashed border-amber-300 rounded-xl text-xs text-slate-600 text-center">
+                          Chưa có đề mẫu nào. Thầy/cô có thể bấm <strong>&ldquo;Lưu mẫu&rdquo;</strong> trên bất kỳ đề thi nào bên dưới hoặc khi đang tạo đề từ File!
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          {savedTemplates.map((tpl) => (
+                            <div
+                              key={tpl.id}
+                              className="p-3.5 bg-white border border-amber-200 rounded-xl flex flex-col justify-between gap-2.5 shadow-xs"
+                            >
+                              <div className="space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-100 text-amber-900">
+                                    {tpl.subject === 'math'
+                                      ? 'Toán 4'
+                                      : tpl.subject === 'vietnamese'
+                                        ? 'Tiếng Việt 4'
+                                        : 'Tiếng Anh 4'}
+                                  </span>
+                                  <span className="text-[11px] font-semibold text-slate-500">
+                                    {tpl.questions.length} câu · {tpl.durationMinutes || 20} phút
+                                  </span>
+                                </div>
+                                <h5 className="text-sm font-bold text-slate-900 leading-snug">
+                                  {tpl.title}
+                                </h5>
+                                {tpl.scopeLabel && (
+                                  <p className="text-[11px] text-slate-500 line-clamp-1">
+                                    {tpl.scopeLabel}
+                                  </p>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                                <button
+                                  type="button"
+                                  onClick={() => handleUseTemplateToAssign(tpl)}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-lg cursor-pointer"
+                                >
+                                  <CopyPlus className="w-3.5 h-3.5" />
+                                  <span>Giao đề này cho lớp khác</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={contestActionBusyId === tpl.id}
+                                  onClick={() => handleDeleteTemplate(tpl)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 rounded-lg cursor-pointer disabled:opacity-50"
+                                  title="Xóa đề mẫu này"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>Xóa</span>
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
@@ -2569,6 +2884,12 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                                   <Shield className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
                                   {getAnswerReviewModeShortLabel(c.answerReviewMode)}
                                 </span>
+                                {(c.shuffleQuestions !== false || c.shuffleOptions !== false) && (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 whitespace-nowrap">
+                                    <Shuffle className="w-3 h-3 shrink-0" />
+                                    Trộn đề
+                                  </span>
+                                )}
                                 {c.difficultyFilter && c.difficultyFilter !== 'all' && (
                                   <span className="font-semibold text-amber-700 whitespace-nowrap">
                                     Mức độ: {c.difficultyFilter === 'basic' ? 'Cơ bản' : 'Nâng cao'}
@@ -2658,6 +2979,16 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                                 >
                                   <CopyPlus className="w-3.5 h-3.5" />
                                   <span>Nhân bản</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={contestActionBusyId === c.id}
+                                  onClick={() => handleSaveContestAsTemplate(c)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-xl cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                                  title="Lưu đề này vào Kho đề mẫu để tái sử dụng cho các lớp khác"
+                                >
+                                  <Bookmark className="w-3.5 h-3.5" />
+                                  <span>Lưu mẫu</span>
                                 </button>
                                 <button
                                   type="button"
@@ -2774,15 +3105,35 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                                 </div>
                               </div>
                               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={editRevealAfterDeadline}
-                                    onChange={(e) => setEditRevealAfterDeadline(e.target.checked)}
-                                    className="rounded border-slate-300 text-sky-600"
-                                  />
-                                  <span>Tự động mở đáp án sau khi qua hạn nộp</span>
-                                </label>
+                                <div className="flex flex-wrap items-center gap-4">
+                                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={editRevealAfterDeadline}
+                                      onChange={(e) => setEditRevealAfterDeadline(e.target.checked)}
+                                      className="rounded border-slate-300 text-sky-600"
+                                    />
+                                    <span>Tự động mở đáp án sau hạn nộp</span>
+                                  </label>
+                                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={editShuffleQuestions}
+                                      onChange={(e) => setEditShuffleQuestions(e.target.checked)}
+                                      className="rounded border-slate-300 text-emerald-600"
+                                    />
+                                    <span>Trộn câu hỏi</span>
+                                  </label>
+                                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={editShuffleOptions}
+                                      onChange={(e) => setEditShuffleOptions(e.target.checked)}
+                                      className="rounded border-slate-300 text-emerald-600"
+                                    />
+                                    <span>Trộn đáp án A/B/C/D</span>
+                                  </label>
+                                </div>
                                 <div className="flex items-center gap-2">
                                   <button
                                     type="button"
@@ -2803,91 +3154,170 @@ export const ContestManagerModal: React.FC<ContestManagerModalProps> = ({
                             </form>
                           )}
 
-                          {/* Teacher Submission Results Table */}
-                          {canManage && showResults && (
-                            <div className="mt-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <h5 className="text-xs font-bold text-slate-800">
-                                  Thống kê bài nộp học sinh ({contestSubs.length} lượt nộp)
-                                </h5>
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      exportContestScoresToCsv(
-                                        c,
-                                        getAssignedStudentsForContest(c),
-                                        submissions
-                                      )
-                                    }
-                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-emerald-900 bg-emerald-100 hover:bg-emerald-200 border border-emerald-300 rounded-lg cursor-pointer"
-                                  >
-                                    <Download className="w-3.5 h-3.5" />
-                                    <span>Xuất bảng điểm Excel (.csv)</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setZaloModalState({ contest: c, mode: 'remind_missing' })
-                                    }
-                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg cursor-pointer"
-                                  >
-                                    <MessageSquareShare className="w-3.5 h-3.5" />
-                                    <span>Tạo tin nhắn Zalo nhắc HS chưa nộp</span>
-                                  </button>
+                          {/* Teacher Submission Results Table (Grouped by Student with Attempt History) */}
+                          {canManage && showResults && (() => {
+                            const studentSummaries = summarizeStudentContestSubmissions(submissions, c.id);
+                            return (
+                              <div className="mt-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <h5 className="text-xs font-bold text-slate-800">
+                                    Thống kê bài nộp ({studentSummaries.length} học sinh · {contestSubs.length} lượt nộp)
+                                  </h5>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        exportContestScoresToCsv(
+                                          c,
+                                          getAssignedStudentsForContest(c),
+                                          submissions
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-emerald-900 bg-emerald-100 hover:bg-emerald-200 border border-emerald-300 rounded-lg cursor-pointer"
+                                    >
+                                      <Download className="w-3.5 h-3.5" />
+                                      <span>Xuất bảng điểm Excel (.csv)</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setZaloModalState({ contest: c, mode: 'remind_missing' })
+                                      }
+                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg cursor-pointer"
+                                    >
+                                      <MessageSquareShare className="w-3.5 h-3.5" />
+                                      <span>Tạo tin nhắn Zalo nhắc HS chưa nộp</span>
+                                    </button>
+                                  </div>
                                 </div>
-                              </div>
-                              {contestSubs.length === 0 ? (
-                                <p className="text-xs text-slate-500">
-                                  Chưa có học sinh nào nộp bài cho kỳ thi này.
-                                </p>
-                              ) : (
-                                <div className="overflow-x-auto">
-                                  <table className="w-full text-xs text-left border-collapse">
-                                    <thead>
-                                      <tr className="border-b border-slate-200 text-slate-500">
-                                        <th className="py-1.5 px-2">Học sinh</th>
-                                        <th className="py-1.5 px-2">Lớp</th>
-                                        <th className="py-1.5 px-2">Số câu đúng</th>
-                                        <th className="py-1.5 px-2">Điểm / 10</th>
-                                        <th className="py-1.5 px-2">Thời gian</th>
-                                      </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-slate-100">
-                                      {contestSubs
-                                        .slice()
-                                        .sort((a, b) => b.score / Math.max(1, b.total) - a.score / Math.max(1, a.total))
-                                        .map((sub) => {
-                                          const s10 =
-                                            Math.round((sub.score / Math.max(1, sub.total)) * 100) / 10;
-                                          const mins = Math.floor((sub.timeSpentSeconds || 0) / 60);
-                                          const secs = (sub.timeSpentSeconds || 0) % 60;
+                                {studentSummaries.length === 0 ? (
+                                  <p className="text-xs text-slate-500">
+                                    Chưa có học sinh nào nộp bài cho kỳ thi này.
+                                  </p>
+                                ) : (
+                                  <div className="overflow-x-auto">
+                                    <table className="w-full text-xs text-left border-collapse">
+                                      <thead>
+                                        <tr className="border-b border-slate-200 text-slate-500">
+                                          <th className="py-1.5 px-2">Học sinh</th>
+                                          <th className="py-1.5 px-2">Lớp</th>
+                                          <th className="py-1.5 px-2">Số lần thi</th>
+                                          <th className="py-1.5 px-2">Điểm lần đầu</th>
+                                          <th className="py-1.5 px-2">Điểm cao nhất</th>
+                                          <th className="py-1.5 px-2">Thời gian</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-slate-100">
+                                        {studentSummaries.map((sum) => {
+                                          const first10 =
+                                            Math.round(
+                                              (sum.firstSubmission.score /
+                                                Math.max(1, sum.firstSubmission.total)) *
+                                                100
+                                            ) / 10;
+                                          const best10 =
+                                            Math.round(
+                                              (sum.bestSubmission.score /
+                                                Math.max(1, sum.bestSubmission.total)) *
+                                                100
+                                            ) / 10;
+                                          const mins = Math.floor(
+                                            (sum.bestSubmission.timeSpentSeconds || 0) / 60
+                                          );
+                                          const secs =
+                                            (sum.bestSubmission.timeSpentSeconds || 0) % 60;
+                                          const expandKey = `${c.id}__${sum.userId}`;
+                                          const isExpanded =
+                                            expandedAttemptStudentKey === expandKey;
+
                                           return (
-                                            <tr key={sub.id}>
-                                              <td className="py-1.5 px-2 font-bold text-slate-900">
-                                                {sub.studentName}
-                                              </td>
-                                              <td className="py-1.5 px-2 text-slate-600">
-                                                {sub.className || '—'}
-                                              </td>
-                                              <td className="py-1.5 px-2 font-math">
-                                                {sub.score}/{sub.total}
-                                              </td>
-                                              <td className="py-1.5 px-2 font-bold font-math text-emerald-700">
-                                                {s10} điểm
-                                              </td>
-                                              <td className="py-1.5 px-2 font-mono text-slate-600">
-                                                {mins}p {secs}s
-                                              </td>
-                                            </tr>
+                                            <React.Fragment key={expandKey}>
+                                              <tr>
+                                                <td className="py-2 px-2 font-bold text-slate-900">
+                                                  {sum.studentName}
+                                                </td>
+                                                <td className="py-2 px-2 text-slate-600">
+                                                  {sum.className || '—'}
+                                                </td>
+                                                <td className="py-2 px-2">
+                                                  {sum.attemptCount > 1 ? (
+                                                    <button
+                                                      type="button"
+                                                      onClick={() =>
+                                                        setExpandedAttemptStudentKey(
+                                                          isExpanded ? null : expandKey
+                                                        )
+                                                      }
+                                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 font-bold hover:bg-amber-200 cursor-pointer"
+                                                      title="Bấm xem chi tiết từng lần làm bài"
+                                                    >
+                                                      <span>{sum.attemptCount} lần</span>
+                                                      <span className="text-[10px]">
+                                                        {isExpanded ? '▲' : '▼'}
+                                                      </span>
+                                                    </button>
+                                                  ) : (
+                                                    <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 font-bold">
+                                                      1 lần
+                                                    </span>
+                                                  )}
+                                                </td>
+                                                <td className="py-2 px-2 font-math font-semibold text-slate-700">
+                                                  {first10} điểm
+                                                  <span className="text-[11px] text-slate-400 ml-1">
+                                                    ({sum.firstSubmission.score}/{sum.firstSubmission.total})
+                                                  </span>
+                                                </td>
+                                                <td className="py-2 px-2 font-bold font-math text-emerald-700">
+                                                  {best10} điểm
+                                                  <span className="text-[11px] text-slate-400 font-normal ml-1">
+                                                    ({sum.bestSubmission.score}/{sum.bestSubmission.total})
+                                                  </span>
+                                                </td>
+                                                <td className="py-2 px-2 font-mono text-slate-600">
+                                                  {mins}p {secs}s
+                                                </td>
+                                              </tr>
+                                              {isExpanded && sum.attemptCount > 1 && (
+                                                <tr className="bg-amber-50/50">
+                                                  <td colSpan={6} className="py-2 px-3">
+                                                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-700">
+                                                      <span className="font-bold text-amber-900">
+                                                        Lịch sử làm bài:
+                                                      </span>
+                                                      {sum.allAttempts.map((att, aIdx) => {
+                                                        const a10 =
+                                                          Math.round(
+                                                            (att.score / Math.max(1, att.total)) * 100
+                                                          ) / 10;
+                                                        const aMin = Math.floor(
+                                                          (att.timeSpentSeconds || 0) / 60
+                                                        );
+                                                        const aSec = (att.timeSpentSeconds || 0) % 60;
+                                                        return (
+                                                          <span
+                                                            key={att.id}
+                                                            className="px-2 py-0.5 rounded-md bg-white border border-amber-200 font-medium"
+                                                          >
+                                                            <strong>Lần {att.attemptNumber || aIdx + 1}:</strong>{' '}
+                                                            {a10}đ ({att.score}/{att.total} · {aMin}p{aSec}s)
+                                                          </span>
+                                                        );
+                                                      })}
+                                                    </div>
+                                                  </td>
+                                                </tr>
+                                              )}
+                                            </React.Fragment>
                                           );
                                         })}
-                                    </tbody>
-                                  </table>
-                                </div>
-                              )}
-                            </div>
-                          )}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                       );
                     })}

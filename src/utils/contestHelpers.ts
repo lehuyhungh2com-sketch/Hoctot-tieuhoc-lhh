@@ -3,6 +3,7 @@ import {
   ContestAssignTarget,
   ContestExamType,
   ContestItem,
+  ContestSubmissionRecord,
   Question,
   Subject,
   UserAccount,
@@ -182,6 +183,7 @@ export function canStudentAccessContest(
   contest: ContestItem,
   user: UserAccount | null
 ): boolean {
+  if (contest.isTemplate) return false;
   if (!user) return false;
   if (user.role === 'admin' || user.role === 'teacher') return true;
 
@@ -333,6 +335,104 @@ export function buildExamQuestionPool(
   }
 
   return picked;
+}
+
+function fisherYatesShuffle<T>(arr: T[]): T[] {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+/**
+ * Returns a fresh copy of contest questions with optional shuffling of question order
+ * and MCQ option order (A/B/C/D). Question IDs and answers remain unchanged so grading stays exact.
+ */
+export function prepareShuffledContestQuestions(
+  questions: Question[],
+  shuffleQuestions = true,
+  shuffleOptions = true
+): Question[] {
+  const cloned = questions.map((q) => {
+    if (shuffleOptions && q.type === 'mcq' && Array.isArray(q.options) && q.options.length > 1) {
+      return {
+        ...q,
+        options: fisherYatesShuffle(q.options),
+      };
+    }
+    return { ...q };
+  });
+  return shuffleQuestions && cloned.length > 1 ? fisherYatesShuffle(cloned) : cloned;
+}
+
+export interface StudentContestSummary {
+  userId: string;
+  studentName: string;
+  className: string;
+  attemptCount: number;
+  firstSubmission: ContestSubmissionRecord;
+  bestSubmission: ContestSubmissionRecord;
+  latestSubmission: ContestSubmissionRecord;
+  allAttempts: ContestSubmissionRecord[];
+}
+
+/**
+ * Groups contest submissions by student, computing total attempts, first-attempt score,
+ * best score, and full chronological attempt list for teacher review & export.
+ */
+export function summarizeStudentContestSubmissions(
+  submissions: ContestSubmissionRecord[],
+  contestId: string
+): StudentContestSummary[] {
+  const filtered = submissions.filter((s) => s.contestId === contestId);
+  const byUser = new Map<string, ContestSubmissionRecord[]>();
+
+  for (const sub of filtered) {
+    const key = sub.userId || sub.studentName;
+    const list = byUser.get(key) || [];
+    list.push(sub);
+    byUser.set(key, list);
+  }
+
+  const summaries: StudentContestSummary[] = [];
+  byUser.forEach((list, userId) => {
+    const chronological = [...list].sort((a, b) =>
+      (a.submittedAt || '').localeCompare(b.submittedAt || '')
+    );
+    const firstSubmission = chronological[0];
+    const latestSubmission = chronological[chronological.length - 1];
+    const bestSubmission = chronological.reduce((best, curr) => {
+      const bestRatio = best.score / Math.max(1, best.total);
+      const currRatio = curr.score / Math.max(1, curr.total);
+      if (currRatio > bestRatio) return curr;
+      if (currRatio === bestRatio && (curr.timeSpentSeconds || 0) < (best.timeSpentSeconds || 0)) {
+        return curr;
+      }
+      return best;
+    }, chronological[0]);
+
+    summaries.push({
+      userId,
+      studentName: latestSubmission.studentName || firstSubmission.studentName,
+      className: latestSubmission.className || firstSubmission.className || '',
+      attemptCount: chronological.length,
+      firstSubmission,
+      bestSubmission,
+      latestSubmission,
+      allAttempts: chronological,
+    });
+  });
+
+  summaries.sort((a, b) => {
+    const ratioB = b.bestSubmission.score / Math.max(1, b.bestSubmission.total);
+    const ratioA = a.bestSubmission.score / Math.max(1, a.bestSubmission.total);
+    if (ratioB !== ratioA) return ratioB - ratioA;
+    return (a.bestSubmission.timeSpentSeconds || 0) - (b.bestSubmission.timeSpentSeconds || 0);
+  });
+
+  return summaries;
 }
 
 /**

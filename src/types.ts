@@ -223,6 +223,13 @@ export interface UserAccount {
   completedQuestionIds?: string[];
   streakDays: number;
   lastActiveDate?: string;
+  /** Auto-resume tracking for student's most recent lesson */
+  lastActiveSubject?: Subject;
+  lastMathLessonId?: string;
+  lastVietnameseLessonId?: string;
+  lastEnglishLessonId?: string;
+  lastLessonId?: string;
+  lastLessonUpdatedAt?: string;
   createdAt?: string;
 }
 
@@ -275,6 +282,12 @@ export interface ContestItem {
   revealAnswersAfterDeadline?: boolean;
   /** Optional: teacher can temporarily close/lock exam submissions */
   isLocked?: boolean;
+  /** Shuffle question order for each student / attempt (default true) */
+  shuffleQuestions?: boolean;
+  /** Shuffle MCQ option order A/B/C/D for each student / attempt (default true) */
+  shuffleOptions?: boolean;
+  /** When true, stored in teacher's reusable template library and hidden from students */
+  isTemplate?: boolean;
   teacherId: string;
   teacherName: string;
   assignTargetType?: ContestAssignTarget;
@@ -316,5 +329,7 @@ export interface ContestSubmissionRecord {
   total: number;
   starsEarned?: number;
   timeSpentSeconds: number;
+  /** 1-based attempt number for this student on this contest */
+  attemptNumber?: number;
   submittedAt: string;
 }

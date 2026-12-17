@@ -153,6 +153,14 @@ export async function syncStudentPracticeAttempt(params: {
       streakDays,
       lastActiveDate,
     };
+    if (lessonId) {
+      userUpdate.lastActiveSubject = record.subject;
+      userUpdate.lastLessonId = lessonId;
+      userUpdate.lastLessonUpdatedAt = record.timestamp || new Date().toISOString();
+      if (record.subject === 'math') userUpdate.lastMathLessonId = lessonId;
+      else if (record.subject === 'vietnamese') userUpdate.lastVietnameseLessonId = lessonId;
+      else if (record.subject === 'english') userUpdate.lastEnglishLessonId = lessonId;
+    }
     if (record.starsEarned > 0) {
       userUpdate.stars = increment(record.starsEarned);
     }
@@ -298,5 +306,30 @@ export async function fetchStudentCloudProgress(uid: string): Promise<{
     return { attempts: list, completedIds: Array.from(doneSet) };
   } catch {
     return { attempts: [], completedIds: [] };
+  }
+}
+
+/**
+ * Lightweight background update storing the student's most recently selected lesson
+ * so returning on any device opens straight to that lesson.
+ */
+export async function persistStudentLastLessonSelection(
+  uid: string,
+  subject: Subject,
+  lessonId: string
+): Promise<void> {
+  if (!uid || !lessonId) return;
+  try {
+    const payload: Record<string, unknown> = {
+      lastActiveSubject: subject,
+      lastLessonId: lessonId,
+      lastLessonUpdatedAt: new Date().toISOString(),
+    };
+    if (subject === 'math') payload.lastMathLessonId = lessonId;
+    else if (subject === 'vietnamese') payload.lastVietnameseLessonId = lessonId;
+    else if (subject === 'english') payload.lastEnglishLessonId = lessonId;
+    await updateDoc(doc(db, 'users', uid), payload);
+  } catch {
+    // Non-blocking: localStorage still remembers the lesson immediately
   }
 }

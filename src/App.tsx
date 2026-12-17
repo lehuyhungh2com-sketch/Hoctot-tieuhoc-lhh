@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Award,
@@ -56,6 +56,7 @@ import {
 } from './utils/storage';
 import { generateLocalCurriculumPractice } from './utils/extraPracticeFallback';
 import { QuestionCard } from './components/QuestionCard';
+import { EnglishSpeakingStudio } from './components/EnglishSpeakingStudio';
 import { WorksheetScannerTab } from './components/WorksheetScannerTab';
 import { PrintableWorksheetOverlay, PrintJob } from './components/PrintableWorksheet';
 import { ParentCornerModal } from './components/ParentCornerModal';
@@ -95,9 +96,16 @@ import { ADMIN_EMAIL } from './utils/authHelpers';
 import { canStudentAccessContest } from './utils/contestHelpers';
 import {
   fetchStudentCloudProgress,
+  persistStudentLastLessonSelection,
   syncStudentActivityResult,
   syncStudentPracticeAttempt,
 } from './utils/studentStatsSync';
+import {
+  findFirstUncompletedQuestionIndex,
+  loadLocalLastLesson,
+  resolveStudentResumeState,
+  saveLocalLastLesson,
+} from './utils/lastLesson';
 
 type StudentTab = 'math' | 'vietnamese' | 'english' | 'contests' | 'exam' | 'scanner';
 type CurriculumToolTab = 'math' | 'vietnamese' | 'english' | 'scanner' | 'exam';
@@ -139,6 +147,10 @@ export default function App() {
   const [selectedEngWeekId, setSelectedEngWeekId] = useState<string>(ALL_ENGLISH_LESSONS[0].id);
   const [lessonSearch, setLessonSearch] = useState('');
   const [focusIdx, setFocusIdx] = useState(0);
+  const [resumeBannerTitle, setResumeBannerTitle] = useState<string | null>(null);
+  const lessonListContainerRef = useRef<HTMLDivElement | null>(null);
+  const completedIdsRef = useRef<string[]>(completedIds);
+  completedIdsRef.current = completedIds;
 
   // Quick inline profile edit modal (for local/parent adjustments)
   const [editingProfileInline, setEditingProfileInline] = useState(false);
@@ -317,7 +329,6 @@ export default function App() {
     }));
 
     if (loadedUser.role === 'student') {
-      setStudentTab('math');
       const cloud = await fetchStudentCloudProgress(loadedUser.uid);
       const mergedDone = Array.from(
         new Set([
@@ -325,15 +336,38 @@ export default function App() {
           ...cloud.completedIds,
         ])
       );
+      completedIdsRef.current = mergedDone;
       if (mergedDone.length > 0) {
         setCompletedIds(mergedDone);
       } else {
         setCompletedIds([]);
       }
+      const effectiveAttempts = cloud.attempts.length > 0 ? cloud.attempts : attempts;
       if (cloud.attempts.length > 0) {
         setAttempts(cloud.attempts);
       }
+
+      // Auto-resume straight to the student's most recent subject & lesson
+      const localMem = loadLocalLastLesson(loadedUser.uid);
+      const resumed = resolveStudentResumeState({
+        user: loadedUser,
+        localMemory: localMem,
+        attempts: effectiveAttempts,
+        completedIds: mergedDone,
+        allMath: ALL_MATH_LESSONS,
+        allVietnamese: ALL_VIETNAMESE_LESSONS,
+        allEnglish: ALL_ENGLISH_LESSONS,
+      });
+
+      setSemester('all');
+      setLessonSearch('');
+      setSelectedMathWeekId(resumed.mathLessonId);
+      setSelectedVnWeekId(resumed.vietnameseLessonId);
+      setSelectedEngWeekId(resumed.englishLessonId);
+      setStudentTab(resumed.activeSubject);
+      setResumeBannerTitle(resumed.wasResumed ? resumed.resumedLessonTitle : null);
     } else {
+      setResumeBannerTitle(null);
       setStaffSection('overview');
     }
   };
@@ -390,10 +424,6 @@ export default function App() {
     : studentTab === 'contests'
       ? 'math'
       : studentTab;
-
-  useEffect(() => {
-    setFocusIdx(0);
-  }, [activeCurriculumTab, practiceViewMode]);
 
   useEffect(() => {
     if (isStudent) {
@@ -494,6 +524,41 @@ export default function App() {
     return allCurrentLessonQuestions.filter((q) => q.level === difficultyFilter);
   }, [currentLesson, allCurrentLessonQuestions, difficultyFilter]);
 
+  // Jump straight to the first uncompleted question when switching lessons or logging in
+  useEffect(() => {
+    if (!currentLesson) {
+      setFocusIdx(0);
+      return;
+    }
+    if (isStudent) {
+      setFocusIdx(findFirstUncompletedQuestionIndex(visibleQuestions, completedIdsRef.current));
+    } else {
+      setFocusIdx(0);
+    }
+  }, [currentLesson?.id, activeCurriculumTab, practiceViewMode, currentUser?.uid, isStudent]);
+
+  // Auto-scroll the left sidebar lesson list container so the active/resumed lesson is immediately visible
+  useEffect(() => {
+    if (!currentLesson) return;
+    const timer = window.setTimeout(() => {
+      const container = lessonListContainerRef.current;
+      if (!container) return;
+      const targetEl = container.querySelector<HTMLElement>(
+        `[data-lesson-id="${CSS.escape(currentLesson.id)}"]`
+      );
+      if (!targetEl) return;
+      const containerRect = container.getBoundingClientRect();
+      const targetRect = targetEl.getBoundingClientRect();
+      const relativeTop = targetRect.top - containerRect.top + container.scrollTop;
+      const desiredScrollTop = Math.max(
+        0,
+        relativeTop - container.clientHeight / 2 + targetEl.clientHeight / 2
+      );
+      container.scrollTo({ top: desiredScrollTop, behavior: 'smooth' });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [currentLesson?.id, activeCurriculumTab, studentTab, semester]);
+
   const handleGenerateExtraPractice = async (
     targetDifficulty: 'all' | 'basic' | 'advanced' = 'all'
   ) => {
@@ -575,12 +640,21 @@ export default function App() {
   };
 
   const handleSelectWeek = (id: string) => {
+    setResumeBannerTitle(null);
+    let subjectToSave: Subject | null = null;
     if (activeCurriculumTab === 'math') {
       setSelectedMathWeekId(id);
+      subjectToSave = 'math';
     } else if (activeCurriculumTab === 'vietnamese') {
       setSelectedVnWeekId(id);
+      subjectToSave = 'vietnamese';
     } else if (activeCurriculumTab === 'english') {
       setSelectedEngWeekId(id);
+      subjectToSave = 'english';
+    }
+    if (isStudent && currentUser?.uid && subjectToSave) {
+      saveLocalLastLesson(currentUser.uid, subjectToSave, id);
+      persistStudentLastLessonSelection(currentUser.uid, subjectToSave, id);
     }
   };
 
@@ -652,6 +726,10 @@ export default function App() {
           }
         : prev
     );
+
+    if (currentLesson) {
+      saveLocalLastLesson(currentUser.uid, currentLesson.subject, currentLesson.id);
+    }
 
     const completedInLesson = currentLesson
       ? allCurrentLessonQuestions
@@ -1035,7 +1113,10 @@ export default function App() {
               </span>
               <BookOpen className="w-4 h-4 text-slate-400" />
             </div>
-            <div className="space-y-1.5 max-h-[540px] overflow-y-auto pr-1">
+            <div
+              ref={lessonListContainerRef}
+              className="space-y-1.5 max-h-[540px] overflow-y-auto pr-1"
+            >
               {searchedLessons.length === 0 ? (
                 <p className="text-xs text-slate-500 text-center py-6">
                   Không tìm thấy bài học nào phù hợp với &ldquo;{lessonSearch}&rdquo;
@@ -1054,6 +1135,7 @@ export default function App() {
                   return (
                     <button
                       key={lesson.id}
+                      data-lesson-id={lesson.id}
                       type="button"
                       onClick={() => handleSelectWeek(lesson.id)}
                       className={`w-full text-left p-3 rounded-xl border transition-all duration-150 cursor-pointer ${
@@ -1306,6 +1388,26 @@ export default function App() {
                   )}
                 </div>
 
+                {!previewMode && resumeBannerTitle && (
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-900 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <BookMarked className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span>
+                        Chào mừng con quay lại! Hệ thống đã tự động mở tiếp bài gần nhất:{' '}
+                        <strong>{resumeBannerTitle}</strong>.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setResumeBannerTitle(null)}
+                      className="text-emerald-700 hover:text-emerald-950 p-1 cursor-pointer shrink-0"
+                      title="Đóng thông báo"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
                 {practiceBannerMsg && (
                   <div className="p-3 bg-sky-50 border border-sky-200 rounded-xl text-xs text-sky-900 flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
@@ -1322,6 +1424,11 @@ export default function App() {
                   </div>
                 )}
               </div>
+
+              {/* Grade 4 English Free Listening & Speaking Studio (Web Speech API, 0 API cost) */}
+              {currentLesson.subject === 'english' && (
+                <EnglishSpeakingStudio lesson={currentLesson} />
+              )}
 
               {/* Role-Aware Mode Toggle Banner */}
               {previewMode ? (
@@ -2295,6 +2402,7 @@ export default function App() {
       <ContestTakeModal
         contest={activeContestToTake}
         currentUser={currentUser}
+        existingSubmissions={studentSubmissions}
         onClose={() => setActiveContestToTake(null)}
         onSubmissionSaved={(rec, starsEarned) => {
           if (currentUser.role !== 'student') return;
