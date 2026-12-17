@@ -108,6 +108,14 @@ import {
   resolveStudentResumeState,
   saveLocalLastLesson,
 } from './utils/lastLesson';
+import {
+  loadAndSyncUserWorksheets,
+  saveLocalWorksheetsForUser,
+  syncAllWorksheetsToCloud,
+  syncDeleteWorksheetFromCloud,
+  syncRenameWorksheetToCloud,
+  syncSaveWorksheetToCloud,
+} from './utils/worksheetSync';
 
 type StudentTab = 'math' | 'vietnamese' | 'english' | 'contests' | 'exam' | 'scanner';
 type CurriculumToolTab = 'math' | 'vietnamese' | 'english' | 'scanner' | 'exam';
@@ -116,7 +124,7 @@ export default function App() {
   const [profile, setProfile] = useState<StudentProfile>(() => loadProfile());
   const [completedIds, setCompletedIds] = useState<string[]>(() => loadCompletedIds());
   const [attempts, setAttempts] = useState<AttemptRecord[]>(() => loadAttempts());
-  const [worksheets, setWorksheets] = useState<ScannedWorksheet[]>(() => loadWorksheets());
+  const [worksheets, setWorksheets] = useState<ScannedWorksheet[]>([]);
   const [extraQuestions, setExtraQuestions] = useState<Record<string, Question[]>>(() =>
     loadExtraQuestions()
   );
@@ -157,6 +165,9 @@ export default function App() {
   const lessonListContainerRef = useRef<HTMLDivElement | null>(null);
   const completedIdsRef = useRef<string[]>(completedIds);
   completedIdsRef.current = completedIds;
+  const worksheetsRef = useRef<ScannedWorksheet[]>(worksheets);
+  worksheetsRef.current = worksheets;
+  const lastWorksheetSyncAtRef = useRef<number>(0);
 
   // Quick inline profile edit modal (for local/parent adjustments)
   const [editingProfileInline, setEditingProfileInline] = useState(false);
@@ -334,6 +345,14 @@ export default function App() {
       lastActiveDate: loadedUser.lastActiveDate || p.lastActiveDate,
     }));
 
+    // Sync scanned/uploaded tutoring worksheets across all devices for this account
+    loadAndSyncUserWorksheets(loadedUser.uid, loadedUser.tutoringWorksheets)
+      .then((syncedWs) => {
+        setWorksheets(syncedWs);
+        lastWorksheetSyncAtRef.current = Date.now();
+      })
+      .catch(() => {});
+
     if (loadedUser.role === 'student') {
       const cloud = await fetchStudentCloudProgress(loadedUser.uid);
       const mergedDone = Array.from(
@@ -382,6 +401,7 @@ export default function App() {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         setCurrentUser(null);
+        setWorksheets([]);
         setAuthReady(true);
         return;
       }
@@ -450,8 +470,22 @@ export default function App() {
   }, [attempts, isStudent]);
 
   useEffect(() => {
-    saveWorksheets(worksheets);
-  }, [worksheets]);
+    if (currentUser?.uid) {
+      saveLocalWorksheetsForUser(currentUser.uid, worksheets);
+    }
+  }, [worksheets, currentUser?.uid]);
+
+  // Refresh worksheets from Firestore when opening the Phiếu học thêm tab
+  useEffect(() => {
+    if (activeCurriculumTab !== 'scanner' || !currentUser?.uid) return;
+    if (Date.now() - lastWorksheetSyncAtRef.current < 10_000) return;
+    lastWorksheetSyncAtRef.current = Date.now();
+    loadAndSyncUserWorksheets(currentUser.uid)
+      .then((synced) => {
+        setWorksheets(synced);
+      })
+      .catch(() => {});
+  }, [activeCurriculumTab, currentUser?.uid]);
 
   useEffect(() => {
     saveExtraQuestions(extraQuestions);
@@ -866,22 +900,62 @@ export default function App() {
   };
 
   const handleSaveWorksheet = (ws: ScannedWorksheet) => {
-    setWorksheets((prev) => [ws, ...prev]);
+    const nextList = [ws, ...worksheetsRef.current.filter((w) => w.id !== ws.id)];
+    worksheetsRef.current = nextList;
+    setWorksheets(nextList);
+    if (currentUser?.uid) {
+      syncSaveWorksheetToCloud(currentUser.uid, ws, nextList).then((res) => {
+        if (!res.ok) {
+          setSyncWarning(
+            'Phiếu đã lưu trên máy này nhưng chưa đồng bộ được lên tài khoản đám mây. Hãy kiểm tra mạng nhé.'
+          );
+        } else {
+          setSyncWarning(null);
+          lastWorksheetSyncAtRef.current = Date.now();
+        }
+      });
+    }
   };
 
   const handleRenameWorksheet = (id: string, newTitle: string) => {
-    setWorksheets((prev) => prev.map((w) => (w.id === id ? { ...w, title: newTitle } : w)));
+    const nextList = worksheetsRef.current.map((w) => (w.id === id ? { ...w, title: newTitle } : w));
+    worksheetsRef.current = nextList;
+    setWorksheets(nextList);
+    if (currentUser?.uid) {
+      syncRenameWorksheetToCloud(currentUser.uid, id, newTitle, nextList).then((res) => {
+        if (res.ok) lastWorksheetSyncAtRef.current = Date.now();
+      });
+    }
   };
 
   const handleDeleteWorksheet = (id: string) => {
-    setWorksheets((prev) => prev.filter((w) => w.id !== id));
+    const nextList = worksheetsRef.current.filter((w) => w.id !== id);
+    worksheetsRef.current = nextList;
+    setWorksheets(nextList);
+    if (currentUser?.uid) {
+      syncDeleteWorksheetFromCloud(currentUser.uid, id, nextList).then((res) => {
+        if (res.ok) lastWorksheetSyncAtRef.current = Date.now();
+      });
+    }
+  };
+
+  const handleRefreshWorksheetsFromCloud = async () => {
+    if (!currentUser?.uid) return;
+    const synced = await loadAndSyncUserWorksheets(currentUser.uid);
+    worksheetsRef.current = synced;
+    setWorksheets(synced);
+    lastWorksheetSyncAtRef.current = Date.now();
   };
 
   const handleImportBackup = (data: AppBackupData) => {
     setProfile(data.profile);
     setCompletedIds(data.completedQuestionIds);
     setAttempts(data.attempts);
+    worksheetsRef.current = data.worksheets;
     setWorksheets(data.worksheets);
+    if (currentUser?.uid && data.worksheets.length > 0) {
+      syncAllWorksheetsToCloud(currentUser.uid, data.worksheets).catch(() => {});
+    }
   };
 
   const openPrintModal = (title: string, subtitle: string, questions: Question[]) => {
@@ -957,6 +1031,7 @@ export default function App() {
             onSaveWorksheet={handleSaveWorksheet}
             onRenameWorksheet={handleRenameWorksheet}
             onDeleteWorksheet={handleDeleteWorksheet}
+            onRefreshFromCloud={handleRefreshWorksheetsFromCloud}
             onRecordAttempt={handleRecordAttempt}
             onOpenPrint={openPrintModal}
             onBackToLessons={() => setStudentTab(lastSubjectTabRef.current)}

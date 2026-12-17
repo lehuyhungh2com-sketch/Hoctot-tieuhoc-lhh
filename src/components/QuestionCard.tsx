@@ -34,6 +34,7 @@ import {
   setCachedAiHint,
 } from '../utils/aiQuota';
 import { playCorrectChime, playSoftErrorTone } from '../utils/celebration';
+import { isStudentAnswerCorrect, normalizeAnswer } from '../utils/answerGrading';
 
 interface QuestionCardProps {
   question: Question;
@@ -47,22 +48,6 @@ interface QuestionCardProps {
     starsEarned: number;
     usedHint: boolean;
   }) => void;
-}
-
-function normalizeAnswer(val: string, subject: Subject): string {
-  const trimmed = val.trim().replace(/\s+/g, ' ');
-  if (subject === 'math') {
-    const compact = trimmed.replace(/\s+/g, '').replace(/,/g, '.').toLowerCase();
-    // Ignore thousands separator dots in pure Vietnamese integers (e.g. "100.000" === "100000")
-    if (/^\d{1,3}(\.\d{3})+$/.test(compact)) {
-      return compact.replace(/\./g, '');
-    }
-    return compact;
-  }
-  return trimmed
-    .replace(/\s+([?.!,;:])/g, '$1')
-    .replace(/[.!?]+$/g, '')
-    .toLowerCase();
 }
 
 export const QuestionCard: React.FC<QuestionCardProps> = ({
@@ -266,9 +251,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
     } else if (question.type === 'matching' && question.matchingPairs) {
       isExactMatch = question.matchingPairs.every((p) => matchedPairs[p.left] === p.right);
     } else {
-      const normUser = normalizeAnswer(answerText, question.subject);
-      const candidates = [question.answer, ...(question.acceptableAnswers ?? [])];
-      isExactMatch = candidates.some((c) => normalizeAnswer(c, question.subject) === normUser);
+      isExactMatch = isStudentAnswerCorrect(question, answerText);
     }
 
     if (isExactMatch) {
@@ -330,9 +313,16 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
       });
     };
 
-    // Zero-API local grading for all structured/objective question types (saves ~85-90% Gemini API quota!)
+    // Zero-API local grading for objective/numeric/single-word questions;
+    // allow semantic AI check for essays and multi-word English/Vietnamese sentence fills
+    const isMultiWordTextFill =
+      question.type === 'fill' &&
+      (question.subject === 'english' || question.subject === 'vietnamese') &&
+      (answerText.includes(' ') || question.answer.trim().includes(' '));
+
     const needsSemanticAiCheck =
       question.type === 'essay_writing' ||
+      isMultiWordTextFill ||
       (question.type === 'essay_problem' && problemSolution.trim().length > 8);
 
     if (!needsSemanticAiCheck || !canUseStudentAi(false)) {
@@ -402,9 +392,10 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
       const normUser = normalizeAnswer(answerText, question.subject);
       const normExpected = normalizeAnswer(question.answer, question.subject);
       const isClose =
-        normExpected.length > 0 &&
-        (normUser === normExpected ||
-          (question.type === 'essay_problem' && normUser.includes(normExpected)));
+        isStudentAnswerCorrect(question, answerText) ||
+        (normExpected.length > 0 &&
+          question.type === 'essay_problem' &&
+          normUser.includes(normExpected));
 
       if (isClose) {
         if (revealedSolution) {

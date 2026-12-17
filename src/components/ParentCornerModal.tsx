@@ -1,10 +1,12 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   BarChart3,
   Check,
   Download,
   Edit3,
+  ExternalLink,
   Lock,
   Printer,
   RotateCcw,
@@ -15,6 +17,11 @@ import {
 } from 'lucide-react';
 import { AppBackupData, AttemptRecord, Question, ScannedWorksheet, StudentProfile, Subject } from '../types';
 import { buildBackupPayload, parseAndValidateBackup } from '../utils/storage';
+import {
+  createPrintableBlobUrl,
+  sanitizePrintFileName,
+  triggerSafePrint,
+} from '../utils/printHelpers';
 
 function getSubjectLabel(subject: Subject): string {
   if (subject === 'vietnamese') return 'Tiếng Việt';
@@ -73,6 +80,9 @@ export const ParentCornerModal: React.FC<ParentCornerModalProps> = ({
   const [wsTitleDraft, setWsTitleDraft] = useState('');
   const [backupNotice, setBackupNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const importRef = useRef<HTMLInputElement | null>(null);
+  const weeklyReportPrintRef = useRef<HTMLDivElement | null>(null);
+  const [reportPrintBlocked, setReportPrintBlocked] = useState(false);
+  const [reportPrintableUrl, setReportPrintableUrl] = useState<string | null>(null);
 
   const topicStats = useMemo(() => {
     const map = new Map<string, { subject: Subject; topic: string; total: number; correct: number }>();
@@ -96,6 +106,31 @@ export const ParentCornerModal: React.FC<ParentCornerModalProps> = ({
     [attempts]
   );
 
+  const reportTitle = `Báo cáo học tập tuần - ${profile.studentName}`;
+
+  useEffect(() => {
+    if (!isOpen || !unlocked || parentTab !== 'weekly_report') {
+      setReportPrintableUrl(null);
+      setReportPrintBlocked(false);
+      return;
+    }
+    let active = true;
+    let createdUrl: string | null = null;
+    const timer = window.setTimeout(() => {
+      if (!active || !weeklyReportPrintRef.current) return;
+      createdUrl = createPrintableBlobUrl(reportTitle, weeklyReportPrintRef.current);
+      setReportPrintableUrl(createdUrl);
+    }, 0);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [isOpen, unlocked, parentTab, reportTitle, profile.stars, profile.streakDays, attempts.length, worksheets.length]);
+
   if (!isOpen) return null;
 
   const handleClose = () => {
@@ -103,6 +138,7 @@ export const ParentCornerModal: React.FC<ParentCornerModalProps> = ({
     setGateInput('');
     setGateError('');
     setBackupNotice(null);
+    setReportPrintBlocked(false);
     onClose();
   };
 
@@ -160,9 +196,12 @@ export const ParentCornerModal: React.FC<ParentCornerModalProps> = ({
     }
   };
 
+  const reportFileName = sanitizePrintFileName(reportTitle);
+
   return (
-    <div className="no-print fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden shadow-xl">
+    <>
+      <div className="no-print fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden shadow-xl">
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50">
           <div className="flex items-center gap-2.5">
@@ -400,52 +439,107 @@ export const ParentCornerModal: React.FC<ParentCornerModalProps> = ({
               )}
 
               {parentTab === 'weekly_report' && (
-                <div className="space-y-6 bg-slate-50 border border-slate-200 rounded-3xl p-6 md:p-8">
-                  {/* Weekly Report Card Header */}
-                  <div className="border-b border-slate-200 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div>
-                      <p className="text-xs font-bold text-sky-700 uppercase tracking-wider">Học Tốt 4 · Báo cáo học tập định kỳ</p>
-                      <h3 className="text-xl font-bold text-slate-900 mt-0.5">Phiếu Nhận Xét &amp; Tiến Độ Hàng Tuần</h3>
-                      <p className="text-xs text-slate-600 mt-1">
-                        Học sinh: <strong className="text-slate-900">{profile.studentName}</strong> ({profile.schoolName})
+                <div className="space-y-4">
+                  {reportPrintBlocked && (
+                    <div className="px-4 py-3.5 bg-amber-50 border border-amber-200 rounded-2xl flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                        <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                        <div className="text-xs text-amber-950 leading-relaxed">
+                          <p className="font-bold">
+                            Trình duyệt hoặc khung xem trước đang chặn lệnh in trực tiếp.
+                          </p>
+                          <p className="text-amber-900/90 mt-0.5">
+                            Bố/mẹ bấm <strong>&ldquo;Mở tab ngoài để in&rdquo;</strong> hoặc{' '}
+                            <strong>&ldquo;Tải báo cáo (.html)&rdquo;</strong> để in hoặc lưu PDF nhé!
+                          </p>
+                        </div>
+                      </div>
+                      {reportPrintableUrl && (
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <a
+                            href={reportPrintableUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-xl whitespace-nowrap"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Mở tab ngoài để in</span>
+                          </a>
+                          <a
+                            href={reportPrintableUrl}
+                            download={reportFileName}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-amber-950 bg-white border border-amber-300 hover:bg-amber-100 rounded-xl whitespace-nowrap"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Tải báo cáo (.html)</span>
+                          </a>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="space-y-6 bg-slate-50 border border-slate-200 rounded-3xl p-6 md:p-8">
+                    {/* Weekly Report Card Header */}
+                    <div className="border-b border-slate-200 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div>
+                        <p className="text-xs font-bold text-sky-700 uppercase tracking-wider">Học Tốt 4 · Báo cáo học tập định kỳ</p>
+                        <h3 className="text-xl font-bold text-slate-900 mt-0.5">Phiếu Nhận Xét &amp; Tiến Độ Hàng Tuần</h3>
+                        <p className="text-xs text-slate-600 mt-1">
+                          Học sinh: <strong className="text-slate-900">{profile.studentName}</strong> ({profile.schoolName})
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReportPrintBlocked(false);
+                            triggerSafePrint(() => setReportPrintBlocked(true));
+                          }}
+                          className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-sky-600 rounded-xl hover:bg-sky-700 cursor-pointer"
+                        >
+                          <Printer className="w-4 h-4" />
+                          In báo cáo tuần
+                        </button>
+                        {reportPrintableUrl && (
+                          <a
+                            href={reportPrintableUrl}
+                            download={reportFileName}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-100"
+                          >
+                            <Download className="w-3.5 h-3.5 text-sky-600" />
+                            <span>Tải bản in</span>
+                          </a>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Summary Metrics */}
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                      <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-1">
+                        <span className="text-xs text-slate-500 font-medium">Tổng lượt làm bài</span>
+                        <p className="text-xl font-bold text-slate-900 font-math">{attempts.length} lượt</p>
+                      </div>
+                      <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-1">
+                        <span className="text-xs text-amber-700 font-medium">Sao vàng tích lũy</span>
+                        <p className="text-xl font-bold text-amber-950 font-math">{profile.stars} ⭐</p>
+                      </div>
+                      <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-1">
+                        <span className="text-xs text-emerald-700 font-medium">Chuỗi ngày học</span>
+                        <p className="text-xl font-bold text-emerald-950 font-math">{profile.streakDays} ngày 🔥</p>
+                      </div>
+                      <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-1">
+                        <span className="text-xs text-indigo-700 font-medium">Phiếu bài tập đã quét</span>
+                        <p className="text-xl font-bold text-indigo-950 font-math">{worksheets.length} phiếu</p>
+                      </div>
+                    </div>
+
+                    {/* Subject Breakdown & Evaluation */}
+                    <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+                      <h4 className="text-sm font-bold text-slate-900">Đánh giá chung của Thầy/Cô AI:</h4>
+                      <p className="text-sm text-slate-700 leading-relaxed">
+                        Học sinh <strong>{profile.studentName}</strong> đã thể hiện tinh thần học tập tích cực, duy trì chuỗi {profile.streakDays} ngày chăm chỉ. Em nắm vững kiến thức cơ bản các bài học trong tuần, hoàn thành tốt các dạng bài trắc nghiệm và đặt tính. Phụ huynh nên tiếp tục khích lệ em ôn tập thêm các bài tập nâng cao tư duy để đạt kết quả xuất sắc nhất trong các kỳ thi sắp tới.
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => window.print()}
-                      className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-sky-600 rounded-xl hover:bg-sky-700 cursor-pointer self-start sm:self-auto"
-                    >
-                      <Printer className="w-4 h-4" />
-                      In báo cáo tuần
-                    </button>
-                  </div>
-
-                  {/* Summary Metrics */}
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                    <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-1">
-                      <span className="text-xs text-slate-500 font-medium">Tổng lượt làm bài</span>
-                      <p className="text-xl font-bold text-slate-900 font-math">{attempts.length} lượt</p>
-                    </div>
-                    <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-1">
-                      <span className="text-xs text-amber-700 font-medium">Sao vàng tích lũy</span>
-                      <p className="text-xl font-bold text-amber-950 font-math">{profile.stars} ⭐</p>
-                    </div>
-                    <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-1">
-                      <span className="text-xs text-emerald-700 font-medium">Chuỗi ngày học</span>
-                      <p className="text-xl font-bold text-emerald-950 font-math">{profile.streakDays} ngày 🔥</p>
-                    </div>
-                    <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-1">
-                      <span className="text-xs text-indigo-700 font-medium">Phiếu bài tập đã quét</span>
-                      <p className="text-xl font-bold text-indigo-950 font-math">{worksheets.length} phiếu</p>
-                    </div>
-                  </div>
-
-                  {/* Subject Breakdown & Evaluation */}
-                  <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
-                    <h4 className="text-sm font-bold text-slate-900">Đánh giá chung của Thầy/Cô AI:</h4>
-                    <p className="text-sm text-slate-700 leading-relaxed">
-                      Học sinh <strong>{profile.studentName}</strong> đã thể hiện tinh thần học tập tích cực, duy trì chuỗi {profile.streakDays} ngày chăm chỉ. Em nắm vững kiến thức cơ bản các bài học trong tuần, hoàn thành tốt các dạng bài trắc nghiệm và đặt tính. Phụ huynh nên tiếp tục khích lệ em ôn tập thêm các bài tập nâng cao tư duy để đạt kết quả xuất sắc nhất trong các kỳ thi sắp tới.
-                    </p>
                   </div>
                 </div>
               )}
@@ -553,8 +647,60 @@ export const ParentCornerModal: React.FC<ParentCornerModalProps> = ({
             </div>
           )}
         </div>
+        </div>
       </div>
-    </div>
+
+      {/* Print-only copy of Weekly Report so native window.print() does not print blank */}
+      {unlocked && parentTab === 'weekly_report' && (
+        <div ref={weeklyReportPrintRef} className="print-only bg-white text-black p-6 space-y-6">
+          <div className="border-b-2 border-slate-800 pb-4">
+            <p className="text-xs font-bold text-sky-700 uppercase tracking-wider">
+              Học Tốt 4 · Báo cáo học tập định kỳ
+            </p>
+            <h1 className="text-xl font-bold text-slate-950 mt-1">
+              Phiếu Nhận Xét &amp; Tiến Độ Hàng Tuần
+            </h1>
+            <p className="text-xs text-slate-700 mt-1">
+              Học sinh: <strong>{profile.studentName}</strong> ({profile.schoolName})
+            </p>
+          </div>
+
+          <div className="grid grid-cols-4 gap-3">
+            <div className="p-3 rounded-xl border border-slate-300">
+              <span className="text-xs text-slate-600 block">Tổng lượt làm bài</span>
+              <strong className="text-lg text-slate-950">{attempts.length} lượt</strong>
+            </div>
+            <div className="p-3 rounded-xl border border-slate-300">
+              <span className="text-xs text-slate-600 block">Sao vàng tích lũy</span>
+              <strong className="text-lg text-slate-950">{profile.stars} ⭐</strong>
+            </div>
+            <div className="p-3 rounded-xl border border-slate-300">
+              <span className="text-xs text-slate-600 block">Chuỗi ngày học</span>
+              <strong className="text-lg text-slate-950">{profile.streakDays} ngày 🔥</strong>
+            </div>
+            <div className="p-3 rounded-xl border border-slate-300">
+              <span className="text-xs text-slate-600 block">Phiếu đã quét</span>
+              <strong className="text-lg text-slate-950">{worksheets.length} phiếu</strong>
+            </div>
+          </div>
+
+          <div className="p-5 rounded-xl border border-slate-300 space-y-2">
+            <h2 className="text-sm font-bold text-slate-950">Đánh giá chung:</h2>
+            <p className="text-sm text-slate-800 leading-relaxed">
+              Học sinh <strong>{profile.studentName}</strong> đã thể hiện tinh thần học tập tích cực,
+              duy trì chuỗi {profile.streakDays} ngày chăm chỉ. Em nắm vững kiến thức cơ bản các bài
+              học trong tuần, hoàn thành tốt các dạng bài trắc nghiệm và đặt tính. Phụ huynh nên tiếp
+              tục khích lệ em ôn tập thêm các bài tập nâng cao tư duy để đạt kết quả xuất sắc nhất
+              trong các kỳ thi sắp tới.
+            </p>
+          </div>
+
+          <div className="pt-3 border-t border-slate-300 text-center text-[11px] text-slate-500">
+            Báo cáo từ phần mềm <strong>Học Tốt 4</strong> · Bản quyền tác giả: Lê Huy Hùng – GV Trường THCS Lê Hữu Lập
+          </div>
+        </div>
+      )}
+    </>
   );
 };
 

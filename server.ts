@@ -528,9 +528,10 @@ Yêu cầu chi tiết:
 ${subjectInstruction}
 Yêu cầu:
 1. Đặt tiêu đề ngắn gọn, rõ ràng cho phiếu (ví dụ: "Phiếu Toán tuần 12 - Phép nhân", "Phiếu Tiếng Việt tuần 10 - Biện pháp nhân hóa" hoặc "Phiếu Tiếng Anh Unit 5").
-2. Trích xuất đầy đủ từng câu hỏi có trong ảnh. Nếu câu có sẵn A, B, C, D thì đặt type là "mcq" và đưa đủ các lựa chọn (bỏ ký tự A., B., C., D. ở đầu mỗi lựa chọn nếu gọn, hoặc giữ nguyên nội dung chính, và answer phải khớp chính xác với 1 phần tử trong options). Nếu câu tự luận / điền số / điền từ / tính toán / viết câu, đặt type là "fill" và answer là đáp án ngắn gọn chuẩn xác.
+2. Trích xuất đầy đủ từng câu hỏi có trong ảnh. Nếu câu có sẵn A, B, C, D thì đặt type là "mcq" và đưa đủ các lựa chọn (bỏ ký tự A., B., C., D. ở đầu mỗi lựa chọn nếu gọn, hoặc giữ nguyên nội dung chính, và answer phải khớp chính xác với 1 phần tử trong options). Nếu câu tự luận / điền số / điền từ / viết câu, đặt type là "fill".
 3. Với mỗi câu hỏi, tự giải cẩn thận để cung cấp:
-   - answer: Đáp án đúng chính xác.
+   - answer: Đáp án đúng chuẩn xác (nếu đề dạng viết lại câu có từ gợi ý sẵn như "What _______?" thì ghi câu hoàn chỉnh hoặc phần điền và liệt kê thêm dạng còn lại vào acceptableAnswers).
+   - acceptableAnswers: Mảng các cách viết đúng tương đương (ví dụ cả phần điền lẫn câu hoàn chỉnh, dạng viết tắt như "What's his job?", hoặc đáp án có/không kèm đơn vị).
    - hint: 1 gợi ý từng bước ngắn (không lộ đáp án).
    - explanation: Lời giải chi tiết dễ hiểu cho học sinh lớp 4 (xưng Thầy/Cô AI, gọi con).
    - topic: Tên chuyên đề ngắn (ví dụ: "Phép nhân số có nhiều chữ số", "Biện pháp nhân hóa", "Thì hiện tại tiếp diễn").
@@ -567,6 +568,7 @@ Yêu cầu:
                     type: { type: Type.STRING, description: "'mcq' hoặc 'fill'" },
                     options: { type: Type.ARRAY, items: { type: Type.STRING } },
                     answer: { type: Type.STRING },
+                    acceptableAnswers: { type: Type.ARRAY, items: { type: Type.STRING } },
                     hint: { type: Type.STRING },
                     explanation: { type: Type.STRING },
                     topic: { type: Type.STRING },
@@ -602,6 +604,9 @@ Yêu cầu:
               prompt: String(q.prompt ?? `Câu ${idx + 1}`),
               options: isMcq ? opts : undefined,
               answer: String(q.answer ?? '').trim(),
+              acceptableAnswers: Array.isArray(q.acceptableAnswers)
+                ? q.acceptableAnswers.map(String).map((s) => s.trim()).filter(Boolean)
+                : undefined,
               hint: String(q.hint ?? 'Con đọc kỹ đề bài và làm từng bước nhé.'),
               explanation: String(q.explanation ?? ''),
               speakText:
@@ -679,6 +684,7 @@ ${sampleList}`;
                     type: { type: Type.STRING },
                     options: { type: Type.ARRAY, items: { type: Type.STRING } },
                     answer: { type: Type.STRING },
+                    acceptableAnswers: { type: Type.ARRAY, items: { type: Type.STRING } },
                     hint: { type: Type.STRING },
                     explanation: { type: Type.STRING },
                     topic: { type: Type.STRING },
@@ -709,6 +715,9 @@ ${sampleList}`;
               prompt: String(q.prompt ?? `Câu ${idx + 1}`),
               options: isMcq ? opts : undefined,
               answer: String(q.answer ?? '').trim(),
+              acceptableAnswers: Array.isArray(q.acceptableAnswers)
+                ? q.acceptableAnswers.map(String).map((s) => s.trim()).filter(Boolean)
+                : undefined,
               hint: String(q.hint ?? ''),
               explanation: String(q.explanation ?? ''),
               speakText:
@@ -783,6 +792,7 @@ ${sampleList}`;
             },
             options: { type: 'array', items: { type: 'string' } },
             answer: { type: 'string' },
+            acceptableAnswers: { type: 'array', items: { type: 'string' } },
             hint: { type: 'string' },
             explanation: { type: 'string' },
             topic: { type: 'string' },
@@ -1014,10 +1024,11 @@ Quy tắc BẮT BUỘC:
 2. Trích xuất đầy đủ, chính xác từng câu hỏi theo thứ tự (tối đa 30 câu). Nếu 1 bài có nhiều ý nhỏ a, b, c, d độc lập thì tách thành các câu riêng.
 3. Phân loại trường "type" CHỈ dùng đúng 1 trong 2 giá trị "mcq" hoặc "fill":
    - "mcq": Khi câu hỏi có phương án chọn (A, B, C, D). Đưa danh sách phương án sạch vào "options" (bỏ A., B., C., D.), và "answer" trùng khớp hoàn toàn với 1 phần tử trong "options".
-   - "fill": Khi điền số, điền từ, đặt tính, giải toán lời văn, sắp xếp từ, viết câu... "answer" là đáp án ngắn gọn chuẩn xác.
+   - "fill": Khi điền số, điền từ, đặt tính, giải toán lời văn, sắp xếp từ, viết câu... Nếu đề viết lại câu có sẵn từ đầu dòng như "What _____?", ưu tiên đặt đáp án hoàn chỉnh (vd: "What is his job?") hoặc đưa cả phần điền lẫn câu hoàn chỉnh vào "acceptableAnswers".
 4. Nếu có đoạn văn đọc hiểu chung, đưa đoạn văn vào trường "passage" của các câu liên quan.
 5. Tự giải cẩn thận từng câu (giữ văn phong thật súc tích để phản hồi nhanh):
    - answer: Đáp án đúng 100% (nếu tài liệu có bảng đáp án ở cuối thì đối chiếu dùng đáp án đó, không biến bảng đáp án thành câu hỏi).
+   - acceptableAnswers: Các cách viết đúng tương đương (câu đầy đủ vs phần điền, viết tắt tiếng Anh, hoặc có/không kèm đơn vị).
    - hint: 1 câu ngắn gọn hướng dẫn cách làm bằng tiếng Việt (tuyệt đối không lộ kết quả).
    - explanation: 1-2 câu giải thích ngắn gọn bằng tiếng Việt (xưng Thầy/Cô AI gọi con).
    - topic: Tên dạng bài ngắn gọn.
@@ -1207,6 +1218,9 @@ Quy tắc BẮT BUỘC:
           passage: passageStr,
           options: isMcq ? uniqueOpts : undefined,
           answer: finalAnswer,
+          acceptableAnswers: Array.isArray(q.acceptableAnswers)
+            ? q.acceptableAnswers.map((a) => String(a ?? '').trim()).filter(Boolean)
+            : undefined,
           hint:
             typeof q.hint === 'string' && q.hint.trim()
               ? q.hint.trim()

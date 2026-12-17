@@ -53,6 +53,7 @@ interface ParentTutoringWorksheetTabProps {
   onSaveWorksheet: (ws: ScannedWorksheet) => void;
   onRenameWorksheet: (id: string, newTitle: string) => void;
   onDeleteWorksheet: (id: string) => void;
+  onRefreshFromCloud?: () => Promise<void>;
   onRecordAttempt: (params: {
     question: Question;
     studentAnswer: string;
@@ -94,6 +95,7 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
   onSaveWorksheet,
   onRenameWorksheet,
   onDeleteWorksheet,
+  onRefreshFromCloud,
   onRecordAttempt,
   onOpenPrint,
   onBackToLessons,
@@ -129,6 +131,7 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
   const [parsingStage, setParsingStage] = useState<string>('');
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [successBanner, setSuccessBanner] = useState<string | null>(null);
+  const [isSyncingCloud, setIsSyncingCloud] = useState<boolean>(false);
   const [quota, setQuota] = useState(() => getParentScanUsageToday());
 
   // Inline rename / delete confirmation (parent-only)
@@ -328,6 +331,19 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
     }
     setEditingId(null);
     setEditingTitle('');
+  };
+
+  const handleManualCloudSync = async () => {
+    if (!onRefreshFromCloud || isSyncingCloud) return;
+    setIsSyncingCloud(true);
+    try {
+      await onRefreshFromCloud();
+      setSuccessBanner('Đã đồng bộ danh sách phiếu bài tập mới nhất từ tài khoản đám mây.');
+    } catch {
+      setUploadError('Chưa thể đồng bộ lúc này. Hãy kiểm tra kết nối mạng rồi thử lại.');
+    } finally {
+      setIsSyncingCloud(false);
+    }
   };
 
   return (
@@ -846,7 +862,7 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
             </div>
           </div>
 
-          <div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
             <button
               type="button"
               onClick={openParentGate}
@@ -855,6 +871,17 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
               <Camera className="w-4 h-4" />
               <span>Phụ huynh quét phiếu đầu tiên</span>
             </button>
+            {onRefreshFromCloud && (
+              <button
+                type="button"
+                onClick={handleManualCloudSync}
+                disabled={isSyncingCloud}
+                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-4 h-4 ${isSyncingCloud ? 'animate-spin' : ''}`} />
+                <span>{isSyncingCloud ? 'Đang đồng bộ...' : 'Tải lại từ máy khác'}</span>
+              </button>
+            )}
           </div>
         </section>
       ) : (
@@ -867,15 +894,28 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
                   <FolderOpen className="w-4 h-4 text-indigo-600" />
                   <span>Kho phiếu học thêm ({worksheets.length})</span>
                 </h3>
-                {!isParentVerified && (
-                  <button
-                    type="button"
-                    onClick={openParentGate}
-                    className="text-[11px] font-semibold text-indigo-700 hover:underline cursor-pointer"
-                  >
-                    + Phụ huynh thêm
-                  </button>
-                )}
+                <div className="flex items-center gap-2">
+                  {onRefreshFromCloud && (
+                    <button
+                      type="button"
+                      onClick={handleManualCloudSync}
+                      disabled={isSyncingCloud}
+                      title="Đồng bộ phiếu mới từ máy khác"
+                      className="p-1 text-slate-500 hover:text-indigo-700 hover:bg-indigo-50 rounded-md cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isSyncingCloud ? 'animate-spin' : ''}`} />
+                    </button>
+                  )}
+                  {!isParentVerified && (
+                    <button
+                      type="button"
+                      onClick={openParentGate}
+                      className="text-[11px] font-semibold text-indigo-700 hover:underline cursor-pointer"
+                    >
+                      + Phụ huynh thêm
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="space-y-2 max-h-[420px] lg:max-h-[620px] overflow-y-auto pr-0.5">

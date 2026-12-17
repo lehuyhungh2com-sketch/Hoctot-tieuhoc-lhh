@@ -29,6 +29,7 @@ import { Question, Subject, WeekLesson, StudentProfile } from '../types';
 import { EXAM_MILESTONES, ExamMilestone, ExamType, getCurrentAcademicWeek, getSchoolYearDates } from '../utils/schoolCalendar';
 import { ExamPaper, generateExamPaper } from '../utils/examGenerator';
 import { MathVisual } from './MathVisual';
+import { isStudentAnswerCorrect } from '../utils/answerGrading';
 
 interface MockExamTabProps {
   allMathLessons: WeekLesson[];
@@ -254,10 +255,6 @@ export const MockExamTab: React.FC<MockExamTabProps> = ({
     let muc3Total = 0;
 
     const details = currentExam.questions.map((q) => {
-      const studentAns = (answers[q.id] || '').trim().toLowerCase();
-      const expectedAns = q.answer.trim().toLowerCase();
-      const acceptable = (q.acceptableAnswers || []).map((a) => a.trim().toLowerCase());
-
       let isCorrect = false;
 
       if (q.type === 'true_false' && q.trueFalseItems) {
@@ -267,11 +264,7 @@ export const MockExamTab: React.FC<MockExamTabProps> = ({
         const itemPairs = matchingAnswers[q.id] || {};
         isCorrect = q.matchingPairs.every((p) => itemPairs[p.left] === p.right);
       } else {
-        isCorrect =
-          studentAns === expectedAns ||
-          acceptable.includes(studentAns) ||
-          studentAns.replace(/\s+/g, '') === expectedAns.replace(/\s+/g, '') ||
-          acceptable.some((a) => a.replace(/\s+/g, '') === studentAns.replace(/\s+/g, ''));
+        isCorrect = isStudentAnswerCorrect(q, answers[q.id] || '');
       }
 
       if (isCorrect) correctCount++;
@@ -390,15 +383,7 @@ export const MockExamTab: React.FC<MockExamTabProps> = ({
           }
           return;
         }
-        const studentAns = (answers[q.id] || '').trim().toLowerCase();
-        const expectedAns = q.answer.trim().toLowerCase();
-        const acceptable = (q.acceptableAnswers || []).map((a) => a.trim().toLowerCase());
-        if (
-          studentAns === expectedAns ||
-          acceptable.includes(studentAns) ||
-          studentAns.replace(/\s+/g, '') === expectedAns.replace(/\s+/g, '') ||
-          acceptable.some((a) => a.replace(/\s+/g, '') === studentAns.replace(/\s+/g, ''))
-        ) {
+        if (isStudentAnswerCorrect(q, answers[q.id] || '')) {
           correctCount++;
         }
       });

@@ -1,6 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   CheckSquare,
+  Download,
+  ExternalLink,
   KeyRound,
   Lock,
   Printer,
@@ -10,6 +13,11 @@ import {
 } from 'lucide-react';
 import { Question, StudentProfile } from '../types';
 import { MathVisual } from './MathVisual';
+import {
+  createPrintableBlobUrl,
+  sanitizePrintFileName,
+  triggerSafePrint,
+} from '../utils/printHelpers';
 
 export interface PrintJob {
   title: string;
@@ -108,6 +116,9 @@ export const PrintableWorksheetOverlay: React.FC<PrintableWorksheetProps> = ({
   const [showPinSetup, setShowPinSetup] = useState(false);
   const [newPinInput, setNewPinInput] = useState('');
   const [pinSavedMsg, setPinSavedMsg] = useState('');
+  const [printBlocked, setPrintBlocked] = useState(false);
+  const [printableUrl, setPrintableUrl] = useState<string | null>(null);
+  const printDocRef = useRef<HTMLDivElement>(null);
 
   // Reset verification every time a new print preview opens so students can't reuse a past unlock
   useEffect(() => {
@@ -122,11 +133,43 @@ export const PrintableWorksheetOverlay: React.FC<PrintableWorksheetProps> = ({
     setShowPinSetup(false);
     setNewPinInput('');
     setPinSavedMsg('');
+    setPrintBlocked(false);
   }, [job?.title, isStaff]);
+
+  const canShowAnswers = Boolean(job?.includeAnswerKey && (isStaff || parentVerified));
+
+  useEffect(() => {
+    if (!job) {
+      setPrintableUrl(null);
+      return;
+    }
+    let active = true;
+    let createdUrl: string | null = null;
+    const timer = window.setTimeout(() => {
+      if (!active || !printDocRef.current) return;
+      createdUrl = createPrintableBlobUrl(job.title, printDocRef.current);
+      setPrintableUrl(createdUrl);
+    }, 0);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [job, canShowAnswers, profile.studentName, profile.schoolName]);
 
   if (!job) return null;
 
-  const canShowAnswers = job.includeAnswerKey && (isStaff || parentVerified);
+  const downloadFileName = sanitizePrintFileName(job.title);
+
+  const handlePrintClick = () => {
+    setPrintBlocked(false);
+    triggerSafePrint(() => {
+      setPrintBlocked(true);
+    });
+  };
 
   const handleClickAnswerKeyToggle = () => {
     // Turning OFF is always allowed immediately
@@ -202,7 +245,7 @@ export const PrintableWorksheetOverlay: React.FC<PrintableWorksheetProps> = ({
   return (
     <>
       {/* Screen Preview Modal (hidden during print) */}
-      <div className="no-print fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+      <div className="no-print fixed inset-0 z-[70] bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
         <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden shadow-xl">
           {/* Header Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 border-b border-slate-200 bg-slate-50">
@@ -214,11 +257,11 @@ export const PrintableWorksheetOverlay: React.FC<PrintableWorksheetProps> = ({
                 {job.title} · Mặc định chỉ in đề bài (không kèm đáp án)
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={handleClickAnswerKeyToggle}
-                className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-xl border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-semibold rounded-xl border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                   canShowAnswers
                     ? 'bg-emerald-50 border-emerald-300 text-emerald-900 hover:bg-emerald-100'
                     : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-100'
@@ -242,12 +285,24 @@ export const PrintableWorksheetOverlay: React.FC<PrintableWorksheetProps> = ({
 
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={handlePrintClick}
                 className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-sky-600 rounded-xl hover:bg-sky-700 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Printer className="w-4 h-4" />
                 <span>In phiếu ngay</span>
               </button>
+
+              {printableUrl && (
+                <a
+                  href={printableUrl}
+                  download={downloadFileName}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-semibold text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-100 whitespace-nowrap shrink-0"
+                  title="Tải file phiếu A4 để mở in trên bất kỳ trình duyệt nào"
+                >
+                  <Download className="w-4 h-4 text-sky-600" />
+                  <span>Tải bản A4</span>
+                </a>
+              )}
 
               <button
                 type="button"
@@ -259,6 +314,45 @@ export const PrintableWorksheetOverlay: React.FC<PrintableWorksheetProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Blocked Print Fallback Banner (shown when sandboxed iframe / WebView blocks window.print) */}
+          {printBlocked && (
+            <div className="px-5 py-3.5 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <div className="text-xs text-amber-950 leading-relaxed">
+                  <p className="font-bold">
+                    Khung xem trước hoặc trình duyệt hiện tại đang chặn hộp thoại in trực tiếp.
+                  </p>
+                  <p className="text-amber-900/90 mt-0.5">
+                    Bố/mẹ bấm <strong>&ldquo;Mở tab ngoài để in&rdquo;</strong> hoặc{' '}
+                    <strong>&ldquo;Tải file A4 (.html)&rdquo;</strong> bên cạnh, sau đó nhấn In (Ctrl+P / Cmd+P) hoặc Lưu thành PDF nhé!
+                  </p>
+                </div>
+              </div>
+              {printableUrl && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <a
+                    href={printableUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 rounded-xl whitespace-nowrap"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Mở tab ngoài để in</span>
+                  </a>
+                  <a
+                    href={printableUrl}
+                    download={downloadFileName}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-amber-950 bg-white border border-amber-300 hover:bg-amber-100 rounded-xl whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Tải file A4 (.html)</span>
+                  </a>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Parent Verification Gate Panel (shown when student tries to turn on Answer Key) */}
           {gateOpen && !isStaff && !parentVerified && (
@@ -433,7 +527,7 @@ export const PrintableWorksheetOverlay: React.FC<PrintableWorksheetProps> = ({
       </div>
 
       {/* Actual Print-Only Document (visible strictly in @media print) */}
-      <div className="print-only bg-white text-black">
+      <div ref={printDocRef} className="print-only bg-white text-black">
         <PrintDocumentBody
           profile={profile}
           job={{ ...job, includeAnswerKey: canShowAnswers }}
@@ -617,31 +711,37 @@ const PrintDocumentBody: React.FC<{ profile: StudentProfile; job: PrintJob; isPr
       </div>
 
       {/* Structured into 2 Parts: Phần I (Trắc nghiệm khách quan) and Phần II (Tự luận) */}
-      <div className="space-y-6">
-        {/* PART I */}
-        {tracNghiemQs.length > 0 && (
-          <div className="space-y-4">
-            <div className="bg-slate-100 border border-slate-300 rounded-lg px-3.5 py-2 font-bold text-slate-900 text-xs">
-              Phần I: Trắc nghiệm khách quan ({tracNghiemQs.length} câu)
-            </div>
+      {job.questions.length === 0 ? (
+        <div className="py-10 text-center text-sm text-slate-500 border border-dashed border-slate-300 rounded-xl">
+          Phiếu hiện chưa có câu hỏi nào để hiển thị bản in.
+        </div>
+      ) : (
+        <div className="space-y-6">
+          {/* PART I */}
+          {tracNghiemQs.length > 0 && (
             <div className="space-y-4">
-              {tracNghiemQs.map((q, idx) => renderQuestionItem(q, idx))}
+              <div className="bg-slate-100 border border-slate-300 rounded-lg px-3.5 py-2 font-bold text-slate-900 text-xs">
+                Phần I: Trắc nghiệm khách quan ({tracNghiemQs.length} câu)
+              </div>
+              <div className="space-y-4">
+                {tracNghiemQs.map((q, idx) => renderQuestionItem(q, idx))}
+              </div>
             </div>
-          </div>
-        )}
+          )}
 
-        {/* PART II */}
-        {tuLuanQs.length > 0 && (
-          <div className="space-y-4 pt-2">
-            <div className="bg-slate-100 border border-slate-300 rounded-lg px-3.5 py-2 font-bold text-slate-900 text-xs">
-              Phần II: Tự luận ({tuLuanQs.length} câu)
+          {/* PART II */}
+          {tuLuanQs.length > 0 && (
+            <div className="space-y-4 pt-2">
+              <div className="bg-slate-100 border border-slate-300 rounded-lg px-3.5 py-2 font-bold text-slate-900 text-xs">
+                Phần II: Tự luận ({tuLuanQs.length} câu)
+              </div>
+              <div className="space-y-4">
+                {tuLuanQs.map((q, idx) => renderQuestionItem(q, tracNghiemQs.length + idx))}
+              </div>
             </div>
-            <div className="space-y-4">
-              {tuLuanQs.map((q, idx) => renderQuestionItem(q, tracNghiemQs.length + idx))}
-            </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
 
       {/* Optional Parent Answer Key Page (strictly gated) */}
       {job.includeAnswerKey && (

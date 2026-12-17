@@ -9,6 +9,7 @@ import {
   UserAccount,
   WeekLesson,
 } from '../types';
+import { isStudentAnswerCorrect } from './answerGrading';
 
 export const EXAM_TYPE_OPTIONS: {
   id: ContestExamType;
@@ -435,35 +436,8 @@ export function summarizeStudentContestSubmissions(
   return summaries;
 }
 
-/**
- * Normalize text for fair student answer grading (ignores extra spaces, case, trailing punctuation).
- */
-function normalizeAnswerText(str: string): string {
-  return str
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .replace(/[.,;!?]+$/g, '')
-    .trim();
-}
-
 export function checkContestAnswer(question: Question, studentAnswer: string): boolean {
-  const cleaned = normalizeAnswerText(studentAnswer);
-  if (!cleaned) return false;
-
-  const expectedList = [question.answer, ...(question.acceptableAnswers || [])]
-    .filter(Boolean)
-    .map(normalizeAnswerText);
-
-  if (expectedList.includes(cleaned)) return true;
-
-  // For numeric math answers, ignore internal thousands spaces/dots (e.g. "100 000" == "100000")
-  const compactStudent = cleaned.replace(/[\s.]/g, '');
-  if (/^\d+([,/]\d+)?$/.test(compactStudent)) {
-    return expectedList.some((exp) => exp.replace(/[\s.]/g, '') === compactStudent);
-  }
-
-  return false;
+  return isStudentAnswerCorrect(question, studentAnswer);
 }
 
 export interface StudentBadge {

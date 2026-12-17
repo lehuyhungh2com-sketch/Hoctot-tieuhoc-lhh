@@ -25,6 +25,7 @@
         "completedQuestionIds": { "type": "array" },
         "streakDays": { "type": "number" },
         "lastActiveDate": { "type": "string" },
+        "tutoringWorksheets": { "type": "array" },
         "createdAt": { "type": "string" }
       }
     },
@@ -150,6 +151,20 @@
         "endDate": { "type": "string" },
         "createdAt": { "type": "string" }
       }
+    },
+    "TutoringWorksheet": {
+      "description": "Parent-scanned or uploaded worksheet synced across devices for the signed-in user",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 160 },
+        "subject": { "type": "string", "enum": ["math", "vietnamese", "english"] },
+        "summary": { "type": "string", "maxLength": 400 },
+        "sourceFileName": { "type": "string", "maxLength": 160 },
+        "questions": { "type": "array" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      }
     }
   },
   "firestore": {
@@ -193,6 +208,11 @@
         "entity": "PublicAnnouncement",
         "read": "true",
         "write": "isStaff()"
+      },
+      "tutoring_worksheets/{worksheetId}": {
+        "entity": "TutoringWorksheet",
+        "read": "isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin())",
+        "write": "isSignedIn() && request.resource.data.userId == request.auth.uid"
       }
     }
   }

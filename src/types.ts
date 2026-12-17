@@ -230,6 +230,7 @@ export interface UserAccount {
   lastEnglishLessonId?: string;
   lastLessonId?: string;
   lastLessonUpdatedAt?: string;
+  tutoringWorksheets?: ScannedWorksheet[];
   createdAt?: string;
 }
 
