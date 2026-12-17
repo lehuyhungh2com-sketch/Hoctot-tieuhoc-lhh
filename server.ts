@@ -59,12 +59,13 @@ async function generateContentWithFallback(params: {
     if (isAuthError(err)) throw err;
     if (primaryModel === MODEL_NAME) {
       if (isRateLimitError(err)) {
-        hydrogenRateLimitedUntil = Date.now() + 10 * 60 * 1000;
+        hydrogenRateLimitedUntil = Date.now() + 6 * 60 * 60 * 1000;
+        console.log(`[Gemini generateContent] ${MODEL_NAME} rate-limited, switching to ${FAST_FALLBACK_MODEL}.`);
+      } else {
+        console.log(
+          `[Gemini generateContent] ${MODEL_NAME} unavailable, switching to ${FAST_FALLBACK_MODEL}.`
+        );
       }
-      console.warn(
-        `[Gemini generateContent] ${MODEL_NAME} failed, falling back to ${FAST_FALLBACK_MODEL}:`,
-        err instanceof Error ? err.message.slice(0, 180) : String(err)
-      );
       const fallbackConfig = params.config
         ? {
             ...params.config,
@@ -1068,37 +1069,20 @@ Quy tắc BẮT BUỘC:
       }
     };
 
-    const hydrogenAvailable = Date.now() >= hydrogenRateLimitedUntil;
-    const modelAttempts: Array<{ model: string; thinking: 'minimal' | 'low'; timeoutMs: number; label: string }> =
-      hydrogenAvailable
-        ? [
-            {
-              model: MODEL_NAME,
-              thinking: 'low',
-              timeoutMs: 45000,
-              label: `Đang đọc ${prepared.pageCount} trang tài liệu bằng Thầy/Cô AI...`,
-            },
-            {
-              model: FAST_FALLBACK_MODEL,
-              thinking: 'minimal',
-              timeoutMs: 85000,
-              label: 'Đang chuyển sang chế độ đọc nhanh để chuẩn hóa câu hỏi...',
-            },
-          ]
-        : [
-            {
-              model: FAST_FALLBACK_MODEL,
-              thinking: 'minimal',
-              timeoutMs: 85000,
-              label: `Đang đọc ${prepared.pageCount} trang tài liệu và trích xuất câu hỏi...`,
-            },
-            {
-              model: FAST_FALLBACK_MODEL,
-              thinking: 'minimal',
-              timeoutMs: 85000,
-              label: 'Đang hoàn tất chuẩn hóa bài tập...',
-            },
-          ];
+    const modelAttempts: Array<{ model: string; thinking: 'minimal' | 'low'; timeoutMs: number; label: string }> = [
+      {
+        model: FAST_FALLBACK_MODEL,
+        thinking: 'minimal',
+        timeoutMs: 85000,
+        label: `Đang đọc ${prepared.pageCount} trang tài liệu và trích xuất câu hỏi...`,
+      },
+      {
+        model: FAST_FALLBACK_MODEL,
+        thinking: 'minimal',
+        timeoutMs: 85000,
+        label: 'Đang thử đọc lại để hoàn tất chuẩn hóa bài tập...',
+      },
+    ];
 
     let interaction: Awaited<ReturnType<typeof callModelWithTimeout>> | null = null;
     let lastError: unknown = null;
@@ -1117,16 +1101,8 @@ Quy tắc BẮT BUỘC:
         }
       } catch (err) {
         lastError = err;
-        const errStr = err instanceof Error ? err.message : String(err);
-        console.warn(
-          `[parse-file] Attempt ${attemptIdx + 1} (${attempt.model}/${attempt.thinking}) failed:`,
-          errStr.slice(0, 220)
-        );
         if (isAuthError(err)) {
           throw err;
-        }
-        if (attempt.model === MODEL_NAME && isRateLimitError(err)) {
-          hydrogenRateLimitedUntil = Date.now() + 10 * 60 * 1000;
         }
         if (attemptIdx < modelAttempts.length - 1) {
           await new Promise((r) => setTimeout(r, 800));
