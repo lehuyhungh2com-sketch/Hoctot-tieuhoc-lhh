@@ -165,17 +165,38 @@ export async function prepareTeacherUploadFile(file: File): Promise<PreparedTeac
 export async function parseTeacherFileOnServer(params: {
   prepared: PreparedTeacherFile;
   subjectHint: 'auto' | Subject;
-  mode: 'exam' | 'worksheet';
+  mode: 'exam' | 'worksheet' | 'tutoring';
+  customTitle?: string;
 }): Promise<ScannedWorksheet> {
+  return parseMultipleFilesOnServer({
+    files: [params.prepared],
+    subjectHint: params.subjectHint,
+    mode: params.mode,
+    customTitle: params.customTitle,
+  });
+}
+
+export async function parseMultipleFilesOnServer(params: {
+  files: PreparedTeacherFile[];
+  subjectHint: 'auto' | Subject;
+  mode: 'exam' | 'worksheet' | 'tutoring';
+  customTitle?: string;
+}): Promise<ScannedWorksheet> {
+  const firstThumb = params.files.find((f) => f.thumbUrl)?.thumbUrl;
+  const combinedFileNames = params.files.map((f) => f.fileName).join(', ');
+
   const res = await fetch('/api/ai/parse-file', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      fileBase64: params.prepared.fileBase64,
-      fileName: params.prepared.fileName,
-      mimeType: params.prepared.mimeType,
+      files: params.files.map((f) => ({
+        fileBase64: f.fileBase64,
+        fileName: f.fileName,
+        mimeType: f.mimeType,
+      })),
       subjectHint: params.subjectHint,
       mode: params.mode,
+      customTitle: params.customTitle?.trim() || undefined,
     }),
   });
 
@@ -186,7 +207,7 @@ export async function parseTeacherFileOnServer(params: {
 
   return {
     ...(data.worksheet as ScannedWorksheet),
-    sourceFileName: data.worksheet?.sourceFileName || params.prepared.fileName,
-    imageThumbnail: params.prepared.thumbUrl,
+    sourceFileName: data.worksheet?.sourceFileName || combinedFileNames,
+    imageThumbnail: firstThumb,
   };
 }

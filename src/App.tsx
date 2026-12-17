@@ -4,6 +4,7 @@ import {
   Award,
   BookMarked,
   BookOpen,
+  BookOpenCheck,
   Calculator,
   Check,
   Edit3,
@@ -58,6 +59,7 @@ import { generateLocalCurriculumPractice } from './utils/extraPracticeFallback';
 import { QuestionCard } from './components/QuestionCard';
 import { EnglishSpeakingStudio } from './components/EnglishSpeakingStudio';
 import { WorksheetScannerTab } from './components/WorksheetScannerTab';
+import { ParentTutoringWorksheetTab } from './components/ParentTutoringWorksheetTab';
 import { PrintableWorksheetOverlay, PrintJob } from './components/PrintableWorksheet';
 import { ParentCornerModal } from './components/ParentCornerModal';
 import { DeviceTransferModal } from './components/DeviceTransferModal';
@@ -125,6 +127,10 @@ export default function App() {
 
   // Role-specific navigation state
   const [studentTab, setStudentTab] = useState<StudentTab>('math');
+  const lastSubjectTabRef = useRef<Subject>('math');
+  if (studentTab === 'math' || studentTab === 'vietnamese' || studentTab === 'english') {
+    lastSubjectTabRef.current = studentTab;
+  }
   const [staffSection, setStaffSection] = useState<StaffSection>('overview');
   const [staffContestSubTab, setStaffContestSubTab] = useState<'classes' | 'students' | 'contests'>(
     'classes'
@@ -727,22 +733,28 @@ export default function App() {
         : prev
     );
 
-    if (currentLesson) {
+    const isCurriculumLessonAttempt =
+      activeCurriculumTab === 'math' ||
+      activeCurriculumTab === 'vietnamese' ||
+      activeCurriculumTab === 'english';
+
+    if (isCurriculumLessonAttempt && currentLesson) {
       saveLocalLastLesson(currentUser.uid, currentLesson.subject, currentLesson.id);
     }
 
-    const completedInLesson = currentLesson
-      ? allCurrentLessonQuestions
-          .filter((q) => nextCompletedIds.includes(q.id))
-          .map((q) => q.id)
-      : [];
+    const completedInLesson =
+      isCurriculumLessonAttempt && currentLesson
+        ? allCurrentLessonQuestions
+            .filter((q) => nextCompletedIds.includes(q.id))
+            .map((q) => q.id)
+        : [];
 
     syncStudentPracticeAttempt({
       user: currentUser,
       record,
-      lessonId: currentLesson?.id,
-      lessonTitle: currentLesson?.title,
-      totalQuestionsInLesson: currentLesson?.questions.length,
+      lessonId: isCurriculumLessonAttempt ? currentLesson?.id : undefined,
+      lessonTitle: isCurriculumLessonAttempt ? currentLesson?.title : undefined,
+      totalQuestionsInLesson: isCurriculumLessonAttempt ? currentLesson?.questions.length : undefined,
       updatedCompletedInLesson: completedInLesson,
     }).then((res) => {
       if (!res.ok) {
@@ -937,6 +949,20 @@ export default function App() {
     }
 
     if (activeCurriculumTab === 'scanner') {
+      if (!previewMode) {
+        return (
+          <ParentTutoringWorksheetTab
+            worksheets={worksheets}
+            completedIds={completedIds}
+            onSaveWorksheet={handleSaveWorksheet}
+            onRenameWorksheet={handleRenameWorksheet}
+            onDeleteWorksheet={handleDeleteWorksheet}
+            onRecordAttempt={handleRecordAttempt}
+            onOpenPrint={openPrintModal}
+            onBackToLessons={() => setStudentTab(lastSubjectTabRef.current)}
+          />
+        );
+      }
       return (
         <WorksheetScannerTab
           worksheets={worksheets}
@@ -1944,6 +1970,28 @@ export default function App() {
                       <BookMarked className="w-3.5 h-3.5 text-rose-600" />
                       <span>
                         Ôn lỗi sai{unresolvedMistakeCount > 0 ? ` (${unresolvedMistakeCount})` : ''}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setStudentTab((prev) =>
+                          prev === 'scanner' ? lastSubjectTabRef.current : 'scanner'
+                        )
+                      }
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border rounded-lg cursor-pointer whitespace-nowrap transition-colors ${
+                        studentTab === 'scanner'
+                          ? 'text-white bg-indigo-600 border-indigo-600 hover:bg-indigo-700'
+                          : 'text-indigo-900 bg-indigo-50 hover:bg-indigo-100 border-indigo-200'
+                      }`}
+                    >
+                      <BookOpenCheck
+                        className={`w-3.5 h-3.5 ${
+                          studentTab === 'scanner' ? 'text-white' : 'text-indigo-600'
+                        }`}
+                      />
+                      <span>
+                        Phiếu học thêm{worksheets.length > 0 ? ` (${worksheets.length})` : ''}
                       </span>
                     </button>
                     <button

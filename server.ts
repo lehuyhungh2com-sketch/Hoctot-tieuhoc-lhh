@@ -664,77 +664,153 @@ ${sampleList}`;
     }
   });
 
-  // 6. Parse Teacher Uploaded File (DOCX, PDF, TXT, Image) into structured Grade 4 exam / worksheet questions
+  // 6. Parse Uploaded File(s) (DOCX, PDF, TXT, or up to 4 Image pages in 1 AI call) into structured Grade 4 exam / worksheet questions
   app.post('/api/ai/parse-file', async (req: Request, res: Response) => {
     try {
-      const { fileBase64, fileName, mimeType, subjectHint, mode } = req.body ?? {};
-      if (typeof fileBase64 !== 'string' || !fileBase64.trim()) {
-        return res.status(400).json({ error: 'Vui lòng chọn tệp đề thi hoặc phiếu bài tập trước khi phân tích.' });
+      const { fileBase64, fileName, mimeType, files, subjectHint, mode, customTitle } = req.body ?? {};
+
+      type IncomingFileItem = { fileBase64: string; fileName: string; mimeType: string };
+      const incomingFiles: IncomingFileItem[] = Array.isArray(files) && files.length > 0
+        ? files
+            .slice(0, 4)
+            .filter(
+              (f: unknown): f is IncomingFileItem =>
+                Boolean(f && typeof f === 'object' && typeof (f as IncomingFileItem).fileBase64 === 'string')
+            )
+        : typeof fileBase64 === 'string' && fileBase64.trim()
+          ? [{ fileBase64, fileName: String(fileName || 'tai-lieu-cua-co'), mimeType: String(mimeType || '') }]
+          : [];
+
+      if (incomingFiles.length === 0) {
+        return res.status(400).json({ error: 'Vui lòng chọn tệp đề thi hoặc chụp ảnh phiếu bài tập trước khi phân tích.' });
       }
 
-      // Sanitize original filename (remove path separators and control characters)
-      const safeFileName =
-        typeof fileName === 'string'
-          ? fileName
+      const sanitizeName = (raw: unknown) =>
+        typeof raw === 'string'
+          ? raw
               .replace(/[/\\:*?"<>|\x00-\x1f]/g, ' ')
               .replace(/\s+/g, ' ')
               .trim()
-              .slice(0, 120)
+              .slice(0, 120) || 'tai-lieu-cua-co'
           : 'tai-lieu-cua-co';
 
-      const ext = path.extname(safeFileName).toLowerCase();
-      const lowerMime = typeof mimeType === 'string' ? mimeType.toLowerCase().trim() : '';
-
-      if (ext === '.doc' || lowerMime === 'application/msword') {
-        return res.status(400).json({
-          error:
-            'Định dạng Word cũ (.doc) chưa hỗ trợ trực tiếp. Thầy/cô hãy mở file trong Word chọn "Save As -> .docx" hoặc xuất ra ".pdf" rồi tải lên nhé!',
-        });
-      }
-
       type FileKind = 'docx' | 'pdf' | 'txt' | 'image';
-      let fileKind: FileKind | null = null;
-      let resolvedImageMime = 'image/jpeg';
+      type InteractionPart =
+        | { type: 'text'; text: string }
+        | { type: 'image'; mime_type: string; data: string }
+        | { type: 'document'; mime_type: string; data: string };
 
-      if (
-        ext === '.docx' ||
-        lowerMime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-      ) {
-        fileKind = 'docx';
-      } else if (ext === '.pdf' || lowerMime === 'application/pdf') {
-        fileKind = 'pdf';
-      } else if (ext === '.txt' || lowerMime === 'text/plain') {
-        fileKind = 'txt';
-      } else if (
-        ['.jpg', '.jpeg', '.png', '.webp'].includes(ext) ||
-        ['image/jpeg', 'image/png', 'image/webp'].includes(lowerMime)
-      ) {
-        fileKind = 'image';
-        if (lowerMime === 'image/png' || ext === '.png') resolvedImageMime = 'image/png';
-        else if (lowerMime === 'image/webp' || ext === '.webp') resolvedImageMime = 'image/webp';
-        else resolvedImageMime = 'image/jpeg';
+      const contentParts: InteractionPart[] = [];
+      const safeNames: string[] = [];
+      let totalDecodedBytes = 0;
+
+      for (let i = 0; i < incomingFiles.length; i += 1) {
+        const item = incomingFiles[i];
+        const safeName = sanitizeName(item.fileName);
+        safeNames.push(safeName);
+
+        const ext = path.extname(safeName).toLowerCase();
+        const lowerMime = typeof item.mimeType === 'string' ? item.mimeType.toLowerCase().trim() : '';
+
+        if (ext === '.doc' || lowerMime === 'application/msword') {
+          return res.status(400).json({
+            error:
+              'Định dạng Word cũ (.doc) chưa hỗ trợ trực tiếp. Hãy mở file trong Word chọn "Save As -> .docx" hoặc xuất ra ".pdf" rồi tải lên nhé!',
+          });
+        }
+
+        let fileKind: FileKind | null = null;
+        let resolvedImageMime = 'image/jpeg';
+
+        if (
+          ext === '.docx' ||
+          lowerMime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        ) {
+          fileKind = 'docx';
+        } else if (ext === '.pdf' || lowerMime === 'application/pdf') {
+          fileKind = 'pdf';
+        } else if (ext === '.txt' || lowerMime === 'text/plain') {
+          fileKind = 'txt';
+        } else if (
+          ['.jpg', '.jpeg', '.png', '.webp'].includes(ext) ||
+          ['image/jpeg', 'image/png', 'image/webp'].includes(lowerMime)
+        ) {
+          fileKind = 'image';
+          if (lowerMime === 'image/png' || ext === '.png') resolvedImageMime = 'image/png';
+          else if (lowerMime === 'image/webp' || ext === '.webp') resolvedImageMime = 'image/webp';
+          else resolvedImageMime = 'image/jpeg';
+        }
+
+        if (!fileKind) {
+          return res.status(400).json({
+            error:
+              'Định dạng file chưa được hỗ trợ. Vui lòng tải file Word (.docx), PDF (.pdf), văn bản (.txt) hoặc ảnh (JPG, PNG, WEBP).',
+          });
+        }
+
+        const pureBase64 = item.fileBase64.includes(',') ? item.fileBase64.split(',')[1] : item.fileBase64;
+        if (!pureBase64 || pureBase64.length > 22 * 1024 * 1024) {
+          return res.status(400).json({
+            error: 'Tệp tải lên quá lớn (tối đa 15MB). Vui lòng nén nhỏ hoặc tách bớt trang rồi thử lại.',
+          });
+        }
+
+        const buffer = Buffer.from(pureBase64, 'base64');
+        totalDecodedBytes += buffer.length;
+        if (buffer.length === 0 || totalDecodedBytes > 20 * 1024 * 1024) {
+          return res.status(400).json({
+            error: 'Tổng dung lượng tệp không hợp lệ hoặc vượt quá giới hạn 20MB.',
+          });
+        }
+
+        if (fileKind === 'docx') {
+          let extractedText = '';
+          try {
+            const result = await mammoth.extractRawText({ buffer });
+            extractedText = (result.value || '').replace(/\r\n/g, '\n').trim();
+          } catch {
+            return res.status(400).json({
+              error:
+                'Không đọc được file Word (.docx) này. Vui lòng kiểm tra file không bị hỏng hoặc mật khẩu bảo vệ.',
+            });
+          }
+          if (extractedText.length < 10) {
+            return res.status(422).json({
+              error:
+                'File Word (.docx) này có vẻ trống hoặc chỉ chứa ảnh dán bên trong. Nếu đề là ảnh dán trong Word, hãy xuất ra PDF hoặc tải trực tiếp file ảnh nhé!',
+            });
+          }
+          contentParts.push({
+            type: 'text',
+            text: `--- NỘI DUNG TÀI LIỆU WORD "${safeName}" ---\n${extractedText.slice(0, 45000)}`,
+          });
+        } else if (fileKind === 'txt') {
+          const extractedText = buffer.toString('utf8').replace(/\r\n/g, '\n').trim();
+          if (extractedText.length < 10) {
+            return res.status(422).json({
+              error: 'File văn bản (.txt) không có đủ nội dung câu hỏi.',
+            });
+          }
+          contentParts.push({
+            type: 'text',
+            text: `--- NỘI DUNG TÀI LIỆU VĂN BẢN "${safeName}" ---\n${extractedText.slice(0, 45000)}`,
+          });
+        } else if (fileKind === 'pdf') {
+          contentParts.push({
+            type: 'document',
+            mime_type: 'application/pdf',
+            data: pureBase64,
+          });
+        } else {
+          contentParts.push({
+            type: 'image',
+            mime_type: resolvedImageMime,
+            data: pureBase64,
+          });
+        }
       }
 
-      if (!fileKind) {
-        return res.status(400).json({
-          error:
-            'Định dạng file chưa được hỗ trợ. Vui lòng tải file Word (.docx), PDF (.pdf), văn bản (.txt) hoặc ảnh (JPG, PNG, WEBP).',
-        });
-      }
-
-      const pureBase64 = fileBase64.includes(',') ? fileBase64.split(',')[1] : fileBase64;
-      if (!pureBase64 || pureBase64.length > 22 * 1024 * 1024) {
-        return res.status(400).json({
-          error: 'Tệp tải lên quá lớn (tối đa 15MB). Vui lòng nén nhỏ hoặc tách bớt trang rồi thử lại.',
-        });
-      }
-
-      const buffer = Buffer.from(pureBase64, 'base64');
-      if (buffer.length === 0 || buffer.length > 15 * 1024 * 1024) {
-        return res.status(400).json({
-          error: 'Tệp không hợp lệ hoặc vượt quá giới hạn 15MB.',
-        });
-      }
+      const safeFileName = safeNames.join(', ').slice(0, 140);
 
       const subjectInstruction =
         subjectHint === 'math'
@@ -745,13 +821,23 @@ ${sampleList}`;
               ? 'Môn học của tài liệu là: Tiếng Anh lớp 4 ("english").'
               : 'Hãy tự nhận diện môn học của tài liệu là Toán ("math"), Tiếng Việt ("vietnamese") hay Tiếng Anh ("english").';
 
-      const docRoleLabel = mode === 'exam' ? 'đề kiểm tra / kỳ thi' : 'phiếu bài tập';
+      const docRoleLabel =
+        mode === 'exam'
+          ? 'đề kiểm tra / kỳ thi'
+          : mode === 'tutoring'
+            ? 'phiếu bài tập học thêm về nhà của cô giao'
+            : 'phiếu bài tập';
 
-      const baseInstruction = `Hãy đọc kỹ nội dung ${docRoleLabel} lớp 4 sau đây (từ file "${safeFileName}") và chuyển đổi toàn bộ các câu hỏi thành JSON chuẩn để học sinh làm bài trực tiếp và tự động chấm điểm trên phần mềm.
+      const tutoringExtraRule =
+        mode === 'tutoring'
+          ? '\n7. ĐẶC BIỆT CHO PHIẾU HỌC THÊM: Ở trường "hint", hãy viết hướng dẫn học bài theo kiểu gia sư tiểu học (nhắc công thức/quy tắc cần nhớ + gợi ý bước làm đầu tiên thật dễ hiểu, TUYỆT ĐỐI KHÔNG tiết lộ kết quả cuối cùng) để nếu con làm chưa được thì đọc gợi ý là tự suy nghĩ ra cách giải. Ở trường "explanation", trình bày lời giải chi tiết từng bước thật mạch lạc.'
+          : '';
+
+      const baseInstruction = `Hãy đọc kỹ toàn bộ nội dung ${docRoleLabel} lớp 4 sau đây (${safeNames.length} tệp/trang: "${safeFileName}") và chuyển đổi toàn bộ các câu hỏi thành JSON chuẩn để học sinh làm bài trực tiếp và tự động chấm điểm trên phần mềm.
 ${subjectInstruction}
 Quy tắc trích xuất BẮT BUỘC:
-1. Đặt tiêu đề ngắn gọn, rõ ràng (title) phản ánh đúng tên đề/phiếu trong tài liệu (nếu tài liệu có sẵn tiêu đề như "ĐỀ KIỂM TRA GIỮA HỌC KÌ I - TOÁN 4" thì giữ nguyên gọn gàng).
-2. Trích xuất ĐẦY ĐỦ và CHÍNH XÁC từng câu hỏi trong tài liệu (tối đa 40 câu). Không bỏ sót câu nào, giữ đúng số liệu và yêu cầu đề bài.
+1. Đặt tiêu đề ngắn gọn, rõ ràng (title) phản ánh đúng tên đề/phiếu trong tài liệu (nếu tài liệu có sẵn tiêu đề thì giữ nguyên gọn gàng).
+2. Trích xuất ĐẦY ĐỦ và CHÍNH XÁC từng câu hỏi theo đúng thứ tự từ trang đầu đến trang cuối (tối đa 40 câu). Không bỏ sót câu nào, giữ đúng số liệu và yêu cầu đề bài.
 3. Nếu một bài có nhiều ý nhỏ độc lập (ví dụ Bài 1 gồm câu a, b, c, d), có thể tách thành các câu hỏi riêng rõ ràng để học sinh nhập từng đáp án dễ dàng.
 4. Phân loại dạng câu hỏi (type):
    - "mcq": Khi câu hỏi có các phương án lựa chọn (A, B, C, D). Đưa danh sách phương án sạch sẽ vào mảng "options" (bỏ tiền tố "A.", "B.", "C.", "D." ở đầu mỗi lựa chọn), và trường "answer" PHẢI TRÙNG KHỚP HOÀN TOÀN với đúng 1 phần tử trong mảng "options".
@@ -759,73 +845,16 @@ Quy tắc trích xuất BẮT BUỘC:
 5. Nếu câu hỏi thuộc phần Đọc hiểu có đoạn văn/bài thơ đi kèm, hãy đưa đoạn văn đó vào trường "passage" của các câu hỏi liên quan để học sinh đọc được khi làm bài.
 6. Tự giải cẩn thận từng câu để cung cấp chính xác:
    - answer: Đáp án đúng 100% (nếu file có sẵn bảng đáp án ở cuối thì đối chiếu và dùng đáp án chuẩn xác đó, không biến bảng đáp án thành câu hỏi).
-   - hint: 1 gợi ý tư duy ngắn gọn (không lộ đáp án).
+   - hint: Hướng dẫn tư duy từng bước (tuyệt đối không lộ đáp án).
    - explanation: Lời giải chi tiết, dễ hiểu cho học sinh lớp 4 (giọng Thầy/Cô AI gọi con).
    - topic: Tên chuyên đề/dạng bài ngắn gọn.
    - level: "basic" (nhận biết/thông hiểu) hoặc "advanced" (vận dụng/nâng cao).
-   - speakText: CHỈ điền nếu là môn Tiếng Anh (câu/từ tiếng Anh cần đọc).`;
+   - speakText: CHỈ điền nếu là môn Tiếng Anh (câu/từ tiếng Anh cần đọc).${tutoringExtraRule}`;
 
-      let interactionInput:
-        | string
-        | Array<
-            | { type: 'text'; text: string }
-            | { type: 'image'; mime_type: string; data: string }
-            | { type: 'document'; mime_type: string; data: string }
-          >;
-
-      if (fileKind === 'docx') {
-        let extractedText = '';
-        try {
-          const result = await mammoth.extractRawText({ buffer });
-          extractedText = (result.value || '').replace(/\r\n/g, '\n').trim();
-        } catch {
-          return res.status(400).json({
-            error:
-              'Không đọc được file Word (.docx) này. Vui lòng kiểm tra file không bị hỏng hoặc mật khẩu bảo vệ.',
-          });
-        }
-        if (extractedText.length < 10) {
-          return res.status(422).json({
-            error:
-              'File Word (.docx) này có vẻ trống hoặc chỉ chứa ảnh dán bên trong. Nếu đề là ảnh dán trong Word, thầy/cô hãy xuất ra PDF hoặc tải trực tiếp file ảnh nhé!',
-          });
-        }
-        const boundedText = extractedText.slice(0, 45000);
-        interactionInput = `${baseInstruction}\n\n--- NỘI DUNG TÀI LIỆU WORD (.DOCX) ---\n${boundedText}`;
-      } else if (fileKind === 'txt') {
-        const extractedText = buffer.toString('utf8').replace(/\r\n/g, '\n').trim();
-        if (extractedText.length < 10) {
-          return res.status(422).json({
-            error: 'File văn bản (.txt) không có đủ nội dung câu hỏi.',
-          });
-        }
-        const boundedText = extractedText.slice(0, 45000);
-        interactionInput = `${baseInstruction}\n\n--- NỘI DUNG TÀI LIỆU VĂN BẢN (.TXT) ---\n${boundedText}`;
-      } else if (fileKind === 'pdf') {
-        interactionInput = [
-          {
-            type: 'document',
-            mime_type: 'application/pdf',
-            data: pureBase64,
-          },
-          {
-            type: 'text',
-            text: baseInstruction,
-          },
-        ];
-      } else {
-        interactionInput = [
-          {
-            type: 'image',
-            mime_type: resolvedImageMime,
-            data: pureBase64,
-          },
-          {
-            type: 'text',
-            text: baseInstruction,
-          },
-        ];
-      }
+      const interactionInput: InteractionPart[] = [
+        ...contentParts,
+        { type: 'text', text: baseInstruction },
+      ];
 
       const ai = getAiClient();
       const interaction = await ai.interactions.create({
@@ -969,20 +998,23 @@ Quy tắc trích xuất BẮT BUỘC:
         });
       }
 
-      const defaultTitle = safeFileName.replace(/\.[^.]+$/, '') || 'Đề bài tập của cô';
+      const customTitleClean =
+        typeof customTitle === 'string' && customTitle.trim() ? customTitle.trim().slice(0, 160) : '';
+      const defaultTitle = safeFileName.replace(/\.[^.]+$/, '') || 'Phiếu bài tập của cô';
 
       return res.json({
         worksheet: {
           id: `ws-file-${Date.now()}`,
           title:
-            typeof parsed.title === 'string' && parsed.title.trim()
+            customTitleClean ||
+            (typeof parsed.title === 'string' && parsed.title.trim()
               ? parsed.title.trim().slice(0, 160)
-              : defaultTitle,
+              : defaultTitle),
           subject,
           summary:
             typeof parsed.summary === 'string' && parsed.summary.trim()
               ? parsed.summary.trim().slice(0, 300)
-              : `Số hóa tự động từ file "${safeFileName}" (${questions.length} câu hỏi).`,
+              : `Số hóa tự động từ "${safeFileName}" (${questions.length} câu hỏi).`,
           sourceFileName: safeFileName,
           createdAt: new Date().toISOString(),
           questions,
@@ -992,7 +1024,7 @@ Quy tắc trích xuất BẮT BUỘC:
       return handleAiError(
         res,
         error,
-        'Không thể phân tích file tài liệu lúc này. Thầy/cô vui lòng thử lại sau giây lát!'
+        'Không thể phân tích file tài liệu lúc này. Vui lòng thử lại sau giây lát!'
       );
     }
   });
@@ -1001,7 +1033,7 @@ Quy tắc trích xuất BẮT BUỘC:
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, watch: null },
       appType: 'spa',
     });
     app.use(vite.middlewares);
