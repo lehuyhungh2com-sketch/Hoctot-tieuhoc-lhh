@@ -50,7 +50,7 @@ import {
 interface ParentTutoringWorksheetTabProps {
   worksheets: ScannedWorksheet[];
   completedIds: string[];
-  onSaveWorksheet: (ws: ScannedWorksheet) => void;
+  onSaveWorksheet: (ws: ScannedWorksheet) => Promise<boolean> | void;
   onRenameWorksheet: (id: string, newTitle: string) => void;
   onDeleteWorksheet: (id: string) => void;
   onRefreshFromCloud?: () => Promise<void>;
@@ -296,7 +296,8 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
       const nextQuota = recordParentScanCall();
       setQuota(nextQuota);
 
-      onSaveWorksheet(parsed);
+      setParsingStage('Đang lưu và đồng bộ phiếu lên tài khoản đám mây...');
+      const synced = await Promise.resolve(onSaveWorksheet(parsed));
       setActiveWorksheetId(parsed.id);
       setActiveQuestionIdx(0);
       setStudyMode('single');
@@ -304,7 +305,9 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
       setCustomTitle('');
       setUploadPanelOpen(false);
       setSuccessBanner(
-        `Đã chuẩn hóa xong "${parsed.title}" gồm ${parsed.questions.length} câu hỏi có Gia sư gợi mở từng bước! Phụ huynh có thể nhấn "Khóa & giao máy cho con" để con bắt đầu làm bài.`
+        synced === false
+          ? `Đã chuẩn hóa xong "${parsed.title}" (${parsed.questions.length} câu) trên máy này, nhưng chưa đồng bộ được lên đám mây. Phụ huynh kiểm tra mạng rồi bấm "Tải lại từ máy khác" để đồng bộ nhé.`
+          : `Đã chuẩn hóa & đồng bộ xong "${parsed.title}" (${parsed.questions.length} câu hỏi)! Con có thể làm bài ngay hoặc đăng nhập cùng tài khoản trên máy khác để thấy phiếu này.`
       );
     } catch (err) {
       setUploadError(

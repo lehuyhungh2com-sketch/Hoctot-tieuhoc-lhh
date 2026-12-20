@@ -48,14 +48,17 @@ import {
   loadCompletedIds,
   loadExtraQuestions,
   loadProfile,
-  loadWorksheets,
   saveAttempts,
   saveCompletedIds,
   saveExtraQuestions,
   saveProfile,
-  saveWorksheets,
 } from './utils/storage';
 import { generateLocalCurriculumPractice } from './utils/extraPracticeFallback';
+import {
+  generateMoreAdvancedForLesson,
+  getLessonAdvancedQuestions,
+} from './utils/advancedLessonBank';
+import { AdvancedPracticeModule } from './components/AdvancedPracticeModule';
 import { QuestionCard } from './components/QuestionCard';
 import { EnglishSpeakingStudio } from './components/EnglishSpeakingStudio';
 import { WorksheetScannerTab } from './components/WorksheetScannerTab';
@@ -110,6 +113,7 @@ import {
 } from './utils/lastLesson';
 import {
   loadAndSyncUserWorksheets,
+  loadLocalWorksheetsForUser,
   saveLocalWorksheetsForUser,
   syncAllWorksheetsToCloud,
   syncDeleteWorksheetFromCloud,
@@ -168,6 +172,8 @@ export default function App() {
   const worksheetsRef = useRef<ScannedWorksheet[]>(worksheets);
   worksheetsRef.current = worksheets;
   const lastWorksheetSyncAtRef = useRef<number>(0);
+  const hydratedWorksheetsUidRef = useRef<string | null>(null);
+  const activeHydrationUidRef = useRef<string | null>(null);
 
   // Quick inline profile edit modal (for local/parent adjustments)
   const [editingProfileInline, setEditingProfileInline] = useState(false);
@@ -285,6 +291,11 @@ export default function App() {
         for (const q of lesson.questions) {
           map.set(q.id, q);
         }
+        for (const aq of getLessonAdvancedQuestions(lesson)) {
+          if (!map.has(aq.id)) {
+            map.set(aq.id, aq);
+          }
+        }
       }
     };
     pushLessons(ALL_MATH_LESSONS);
@@ -345,13 +356,27 @@ export default function App() {
       lastActiveDate: loadedUser.lastActiveDate || p.lastActiveDate,
     }));
 
-    // Sync scanned/uploaded tutoring worksheets across all devices for this account
-    loadAndSyncUserWorksheets(loadedUser.uid, loadedUser.tutoringWorksheets)
-      .then((syncedWs) => {
-        setWorksheets(syncedWs);
-        lastWorksheetSyncAtRef.current = Date.now();
-      })
-      .catch(() => {});
+    // Load per-user local cache immediately (without marking hydrated for empty arrays),
+    // then sync & merge across Server API + Firestore so any device sees all worksheets.
+    if (activeHydrationUidRef.current !== loadedUser.uid) {
+      activeHydrationUidRef.current = loadedUser.uid;
+      hydratedWorksheetsUidRef.current = null;
+      const localCached = loadLocalWorksheetsForUser(loadedUser.uid);
+      if (localCached.length > 0) {
+        worksheetsRef.current = localCached;
+        setWorksheets(localCached);
+      }
+      loadAndSyncUserWorksheets(loadedUser.uid, loadedUser.tutoringWorksheets)
+        .then((syncedWs) => {
+          hydratedWorksheetsUidRef.current = loadedUser.uid;
+          worksheetsRef.current = syncedWs;
+          setWorksheets(syncedWs);
+          lastWorksheetSyncAtRef.current = Date.now();
+        })
+        .catch(() => {
+          hydratedWorksheetsUidRef.current = loadedUser.uid;
+        });
+    }
 
     if (loadedUser.role === 'student') {
       const cloud = await fetchStudentCloudProgress(loadedUser.uid);
@@ -400,6 +425,8 @@ export default function App() {
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
+        activeHydrationUidRef.current = null;
+        hydratedWorksheetsUidRef.current = null;
         setCurrentUser(null);
         setWorksheets([]);
         setAuthReady(true);
@@ -470,22 +497,47 @@ export default function App() {
   }, [attempts, isStudent]);
 
   useEffect(() => {
-    if (currentUser?.uid) {
+    if (currentUser?.uid && hydratedWorksheetsUidRef.current === currentUser.uid) {
       saveLocalWorksheetsForUser(currentUser.uid, worksheets);
     }
   }, [worksheets, currentUser?.uid]);
 
-  // Refresh worksheets from Firestore when opening the Phiếu học thêm tab
+  // Refresh worksheets from Cloud / Server when opening worksheet tabs or returning to browser tab
   useEffect(() => {
-    if (activeCurriculumTab !== 'scanner' || !currentUser?.uid) return;
-    if (Date.now() - lastWorksheetSyncAtRef.current < 10_000) return;
-    lastWorksheetSyncAtRef.current = Date.now();
-    loadAndSyncUserWorksheets(currentUser.uid)
-      .then((synced) => {
-        setWorksheets(synced);
-      })
-      .catch(() => {});
-  }, [activeCurriculumTab, currentUser?.uid]);
+    const uid = currentUser?.uid;
+    if (!uid) return;
+    const isViewingWorksheetArea =
+      activeCurriculumTab === 'scanner' ||
+      (isStaff && (staffSection === 'classes' || staffSection === 'contests'));
+
+    const triggerSyncIfStale = (minIntervalMs: number) => {
+      if (Date.now() - lastWorksheetSyncAtRef.current < minIntervalMs) return;
+      lastWorksheetSyncAtRef.current = Date.now();
+      loadAndSyncUserWorksheets(uid)
+        .then((synced) => {
+          hydratedWorksheetsUidRef.current = uid;
+          worksheetsRef.current = synced;
+          setWorksheets(synced);
+        })
+        .catch(() => {});
+    };
+
+    if (isViewingWorksheetArea) {
+      triggerSyncIfStale(5_000);
+    }
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'hidden') return;
+      triggerSyncIfStale(10_000);
+    };
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    return () => {
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
+  }, [activeCurriculumTab, staffSection, isStaff, currentUser?.uid]);
 
   useEffect(() => {
     saveExtraQuestions(extraQuestions);
@@ -544,25 +596,38 @@ export default function App() {
   const currentLesson =
     activeLessons.find((l) => l.id === activeWeekId) || activeLessons[0] || null;
 
+  const currentLessonAdvancedQuestions = useMemo(() => {
+    if (!currentLesson) return [];
+    const baseAdv = getLessonAdvancedQuestions(currentLesson);
+    const extraAdv = (extraQuestions[currentLesson.id] || []).filter(
+      (q) => q.level === 'advanced'
+    );
+    const seenIds = new Set(baseAdv.map((q) => q.id));
+    return [...baseAdv, ...extraAdv.filter((q) => !seenIds.has(q.id))];
+  }, [currentLesson, extraQuestions]);
+
   const allCurrentLessonQuestions = useMemo(() => {
     if (!currentLesson) return [];
     const base = currentLesson.questions;
     const extras = extraQuestions[currentLesson.id] || [];
-    let combined = [...base, ...extras];
-    if (combined.length < 15) {
-      const generated = generateLocalCurriculumPractice(currentLesson, 'all');
-      const existingIds = new Set(combined.map((q) => q.id));
-      const newItems = generated.filter((q) => !existingIds.has(q.id));
-      combined = [...combined, ...newItems];
+    const combined: Question[] = [];
+    const seenIds = new Set<string>();
+    for (const q of [...base, ...currentLessonAdvancedQuestions, ...extras]) {
+      if (seenIds.has(q.id)) continue;
+      seenIds.add(q.id);
+      combined.push(q);
     }
     return combined;
-  }, [currentLesson, extraQuestions]);
+  }, [currentLesson, currentLessonAdvancedQuestions, extraQuestions]);
 
   const visibleQuestions = useMemo(() => {
     if (!currentLesson) return [];
-    if (difficultyFilter === 'all') return allCurrentLessonQuestions;
-    return allCurrentLessonQuestions.filter((q) => q.level === difficultyFilter);
-  }, [currentLesson, allCurrentLessonQuestions, difficultyFilter]);
+    if (difficultyFilter === 'advanced') return currentLessonAdvancedQuestions;
+    if (difficultyFilter === 'basic') {
+      return allCurrentLessonQuestions.filter((q) => q.level === 'basic');
+    }
+    return allCurrentLessonQuestions;
+  }, [currentLesson, allCurrentLessonQuestions, currentLessonAdvancedQuestions, difficultyFilter]);
 
   // Jump straight to the first uncompleted question when switching lessons or logging in
   useEffect(() => {
@@ -606,15 +671,20 @@ export default function App() {
     setGeneratingPractice(true);
     setPracticeBannerMsg(null);
 
-    // For students: use instant local practice generator (0 Gemini API calls — saves quota for the whole class!)
+    // For students (or advanced local mode): use instant deterministic topic-matched generator (0 Gemini API quota burn)
     if (!isStaff) {
-      const localQuestions = generateLocalCurriculumPractice(currentLesson, targetDifficulty);
+      const localQuestions =
+        targetDifficulty === 'advanced'
+          ? generateMoreAdvancedForLesson(currentLesson, Date.now())
+          : generateLocalCurriculumPractice(currentLesson, targetDifficulty);
       setExtraQuestions((prev) => ({
         ...prev,
         [currentLesson.id]: [...(prev[currentLesson.id] || []), ...localQuestions],
       }));
       setPracticeBannerMsg(
-        `Đã bổ sung nhanh ${localQuestions.length} câu hỏi luyện tập mới cho ${currentLesson.title}.`
+        targetDifficulty === 'advanced'
+          ? `Đã bổ sung ${localQuestions.length} thử thách nâng cao mới cho ${currentLesson.title}.`
+          : `Đã bổ sung nhanh ${localQuestions.length} câu hỏi luyện tập mới cho ${currentLesson.title}.`
       );
       setGeneratingPractice(false);
       return;
@@ -639,12 +709,17 @@ export default function App() {
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.questions) && data.questions.length > 0) {
-          newQuestions = data.questions;
+          newQuestions = data.questions.map((q: Question) =>
+            targetDifficulty === 'advanced' ? { ...q, level: 'advanced' as const } : q
+          );
         }
       }
 
       if (newQuestions.length === 0) {
-        newQuestions = generateLocalCurriculumPractice(currentLesson, targetDifficulty);
+        newQuestions =
+          targetDifficulty === 'advanced'
+            ? generateMoreAdvancedForLesson(currentLesson, Date.now())
+            : generateLocalCurriculumPractice(currentLesson, targetDifficulty);
       }
 
       setExtraQuestions((prev) => ({
@@ -653,16 +728,23 @@ export default function App() {
       }));
 
       setPracticeBannerMsg(
-        `Đã bổ sung thêm ${newQuestions.length} câu hỏi luyện tập mới cho ${currentLesson.title}.`
+        targetDifficulty === 'advanced'
+          ? `Đã bổ sung ${newQuestions.length} thử thách nâng cao mới cho ${currentLesson.title}.`
+          : `Đã bổ sung thêm ${newQuestions.length} câu hỏi luyện tập mới cho ${currentLesson.title}.`
       );
     } catch {
-      const fallbackQuestions = generateLocalCurriculumPractice(currentLesson, targetDifficulty);
+      const fallbackQuestions =
+        targetDifficulty === 'advanced'
+          ? generateMoreAdvancedForLesson(currentLesson, Date.now())
+          : generateLocalCurriculumPractice(currentLesson, targetDifficulty);
       setExtraQuestions((prev) => ({
         ...prev,
         [currentLesson.id]: [...(prev[currentLesson.id] || []), ...fallbackQuestions],
       }));
       setPracticeBannerMsg(
-        `Đã bổ sung thêm ${fallbackQuestions.length} câu hỏi luyện tập cho ${currentLesson.title}.`
+        targetDifficulty === 'advanced'
+          ? `Đã bổ sung ${fallbackQuestions.length} thử thách nâng cao mới cho ${currentLesson.title}.`
+          : `Đã bổ sung thêm ${fallbackQuestions.length} câu hỏi luyện tập cho ${currentLesson.title}.`
       );
     } finally {
       setGeneratingPractice(false);
@@ -681,6 +763,7 @@ export default function App() {
 
   const handleSelectWeek = (id: string) => {
     setResumeBannerTitle(null);
+    setPracticeBannerMsg(null);
     let subjectToSave: Subject | null = null;
     if (activeCurriculumTab === 'math') {
       setSelectedMathWeekId(id);
@@ -788,7 +871,9 @@ export default function App() {
       record,
       lessonId: isCurriculumLessonAttempt ? currentLesson?.id : undefined,
       lessonTitle: isCurriculumLessonAttempt ? currentLesson?.title : undefined,
-      totalQuestionsInLesson: isCurriculumLessonAttempt ? currentLesson?.questions.length : undefined,
+      totalQuestionsInLesson: isCurriculumLessonAttempt
+        ? allCurrentLessonQuestions.length
+        : undefined,
       updatedCompletedInLesson: completedInLesson,
     }).then((res) => {
       if (!res.ok) {
@@ -899,22 +984,22 @@ export default function App() {
     setEditingProfileInline(false);
   };
 
-  const handleSaveWorksheet = (ws: ScannedWorksheet) => {
+  const handleSaveWorksheet = async (ws: ScannedWorksheet): Promise<boolean> => {
     const nextList = [ws, ...worksheetsRef.current.filter((w) => w.id !== ws.id)];
     worksheetsRef.current = nextList;
     setWorksheets(nextList);
-    if (currentUser?.uid) {
-      syncSaveWorksheetToCloud(currentUser.uid, ws, nextList).then((res) => {
-        if (!res.ok) {
-          setSyncWarning(
-            'Phiếu đã lưu trên máy này nhưng chưa đồng bộ được lên tài khoản đám mây. Hãy kiểm tra mạng nhé.'
-          );
-        } else {
-          setSyncWarning(null);
-          lastWorksheetSyncAtRef.current = Date.now();
-        }
-      });
+    if (!currentUser?.uid) return false;
+    hydratedWorksheetsUidRef.current = currentUser.uid;
+    const res = await syncSaveWorksheetToCloud(currentUser.uid, ws, nextList);
+    if (!res.ok) {
+      setSyncWarning(
+        'Phiếu đã lưu trên máy này nhưng chưa đồng bộ được lên đám mây. Hãy kiểm tra mạng hoặc bấm Đồng bộ lại.'
+      );
+      return false;
     }
+    setSyncWarning(null);
+    lastWorksheetSyncAtRef.current = Date.now();
+    return true;
   };
 
   const handleRenameWorksheet = (id: string, newTitle: string) => {
@@ -1045,6 +1130,7 @@ export default function App() {
           currentUser={currentUser}
           onSaveWorksheet={handleSaveWorksheet}
           onDeleteWorksheet={handleDeleteWorksheet}
+          onRefreshFromCloud={handleRefreshWorksheetsFromCloud}
           onRecordAttempt={handleRecordAttempt}
           onOpenPrint={openPrintModal}
         />
@@ -1226,7 +1312,14 @@ export default function App() {
                 searchedLessons.map((lesson) => {
                   const isCurrent = currentLesson?.id === lesson.id;
                   const extras = extraQuestions[lesson.id] || [];
-                  const allLessonQuestions = [...lesson.questions, ...extras];
+                  const advList = getLessonAdvancedQuestions(lesson);
+                  const seenLessonQ = new Set<string>();
+                  const allLessonQuestions: Question[] = [];
+                  for (const q of [...lesson.questions, ...advList, ...extras]) {
+                    if (seenLessonQ.has(q.id)) continue;
+                    seenLessonQ.add(q.id);
+                    allLessonQuestions.push(q);
+                  }
                   const doneCount = allLessonQuestions.filter((q) =>
                     completedIds.includes(q.id)
                   ).length;
@@ -1377,117 +1470,121 @@ export default function App() {
                     )}
                   </div>
 
-                  {/* Action Buttons */}
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => handleGenerateExtraPractice('all')}
-                      disabled={generatingPractice}
-                      className="inline-flex items-center gap-2 px-3.5 py-2 text-xs md:text-sm font-semibold text-white bg-sky-600 rounded-xl hover:bg-sky-700 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      {generatingPractice ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : (
-                        <Sparkles className="w-4 h-4 text-amber-300" />
-                      )}
-                      <span>
-                        {generatingPractice ? 'Đang soạn thêm...' : '+3 bài luyện thêm'}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        openPrintModal(
-                          currentLesson.title,
-                          `${
-                            currentLesson.subject === 'math'
-                              ? 'Toán lớp 4 (Kết nối tri thức)'
-                              : currentLesson.subject === 'vietnamese'
-                                ? 'Tiếng Việt lớp 4 (Kết nối tri thức)'
-                                : 'Tiếng Anh lớp 4 (Global Success)'
-                          } · ${currentLesson.topic}`,
-                          visibleQuestions
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs md:text-sm font-semibold text-slate-800 bg-white border border-slate-300 rounded-xl hover:bg-slate-100 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      <Printer className="w-4 h-4 text-slate-600" />
-                      <span>In phiếu A4</span>
-                    </button>
-
-                    {(extraQuestions[currentLesson.id]?.length ?? 0) > 0 && (
+                  {/* Action Buttons (hidden in Advanced mode since AdvancedPracticeModule renders dedicated controls) */}
+                  {difficultyFilter !== 'advanced' && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={handleResetWeekQuestions}
-                        className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-slate-500 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition-colors cursor-pointer"
+                        onClick={() => handleGenerateExtraPractice('all')}
+                        disabled={generatingPractice}
+                        className="inline-flex items-center gap-2 px-3.5 py-2 text-xs md:text-sm font-semibold text-white bg-sky-600 rounded-xl hover:bg-sky-700 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
                       >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>Đặt lại</span>
+                        {generatingPractice ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-4 h-4 text-amber-300" />
+                        )}
+                        <span>
+                          {generatingPractice ? 'Đang soạn thêm...' : '+3 bài luyện thêm'}
+                        </span>
                       </button>
-                    )}
-                  </div>
-                </div>
 
-                {/* Quick Question Navigator Bar */}
-                <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-xs font-semibold text-slate-500 mr-1 shrink-0">
-                      Chuyển nhanh:
-                    </span>
-                    {visibleQuestions.map((q, idx) => {
-                      const isDone = !previewMode && completedIds.includes(q.id);
-                      return (
-                        <button
-                          key={q.id}
-                          type="button"
-                          onClick={() => {
-                            if (practiceViewMode === 'focus') {
-                              setFocusIdx(idx);
-                            } else {
-                              document
-                                .getElementById(`q-${q.id}`)
-                                ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                            }
-                          }}
-                          className={`px-2 py-1 text-xs font-semibold rounded-lg transition-colors inline-flex items-center gap-1 cursor-pointer ${
-                            isDone
-                              ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                              : q.level === 'advanced'
-                                ? 'bg-amber-50 text-amber-900 border border-amber-300'
-                                : 'bg-slate-100 text-slate-700 hover:bg-sky-100 hover:text-sky-800'
-                          }`}
-                        >
-                          <span>Câu {idx + 1}</span>
-                          {isDone ? (
-                            <Check className="w-3 h-3 text-emerald-700" />
-                          ) : q.level === 'advanced' ? (
-                            <span className="text-amber-500 text-[10px]">★</span>
-                          ) : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {!previewMode && (
-                    <div className="text-xs text-slate-600 shrink-0 font-medium">
-                      Tiến độ:{' '}
-                      <span className="font-bold font-mono tabular-nums text-sky-700">
-                        {visibleQuestions.filter((q) => completedIds.includes(q.id)).length}/
-                        {visibleQuestions.length}
-                      </span>{' '}
-                      câu (
-                      {visibleQuestions.length > 0
-                        ? Math.round(
-                            (visibleQuestions.filter((q) => completedIds.includes(q.id)).length /
-                              visibleQuestions.length) *
-                              100
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openPrintModal(
+                            currentLesson.title,
+                            `${
+                              currentLesson.subject === 'math'
+                                ? 'Toán lớp 4 (Kết nối tri thức)'
+                                : currentLesson.subject === 'vietnamese'
+                                  ? 'Tiếng Việt lớp 4 (Kết nối tri thức)'
+                                  : 'Tiếng Anh lớp 4 (Global Success)'
+                            } · ${currentLesson.topic}`,
+                            visibleQuestions
                           )
-                        : 0}
-                      %)
+                        }
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs md:text-sm font-semibold text-slate-800 bg-white border border-slate-300 rounded-xl hover:bg-slate-100 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Printer className="w-4 h-4 text-slate-600" />
+                        <span>In phiếu A4</span>
+                      </button>
+
+                      {(extraQuestions[currentLesson.id]?.length ?? 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleResetWeekQuestions}
+                          className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-slate-500 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition-colors cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Đặt lại</span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
+
+                {/* Quick Question Navigator Bar */}
+                {difficultyFilter !== 'advanced' && (
+                  <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs font-semibold text-slate-500 mr-1 shrink-0">
+                        Chuyển nhanh:
+                      </span>
+                      {visibleQuestions.map((q, idx) => {
+                        const isDone = !previewMode && completedIds.includes(q.id);
+                        return (
+                          <button
+                            key={q.id}
+                            type="button"
+                            onClick={() => {
+                              if (practiceViewMode === 'focus') {
+                                setFocusIdx(idx);
+                              } else {
+                                document
+                                  .getElementById(`q-${q.id}`)
+                                  ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                              }
+                            }}
+                            className={`px-2 py-1 text-xs font-semibold rounded-lg transition-colors inline-flex items-center gap-1 cursor-pointer ${
+                              isDone
+                                ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                                : q.level === 'advanced'
+                                  ? 'bg-amber-50 text-amber-900 border border-amber-300'
+                                  : 'bg-slate-100 text-slate-700 hover:bg-sky-100 hover:text-sky-800'
+                            }`}
+                          >
+                            <span>Câu {idx + 1}</span>
+                            {isDone ? (
+                              <Check className="w-3 h-3 text-emerald-700" />
+                            ) : q.level === 'advanced' ? (
+                              <span className="text-amber-500 text-[10px]">★</span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {!previewMode && (
+                      <div className="text-xs text-slate-600 shrink-0 font-medium">
+                        Tiến độ:{' '}
+                        <span className="font-bold font-mono tabular-nums text-sky-700">
+                          {visibleQuestions.filter((q) => completedIds.includes(q.id)).length}/
+                          {visibleQuestions.length}
+                        </span>{' '}
+                        câu (
+                        {visibleQuestions.length > 0
+                          ? Math.round(
+                              (visibleQuestions.filter((q) => completedIds.includes(q.id)).length /
+                                visibleQuestions.length) *
+                                100
+                            )
+                          : 0}
+                        %)
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {!previewMode && resumeBannerTitle && (
                   <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-900 flex items-center justify-between gap-2">
@@ -1509,7 +1606,7 @@ export default function App() {
                   </div>
                 )}
 
-                {practiceBannerMsg && (
+                {difficultyFilter !== 'advanced' && practiceBannerMsg && (
                   <div className="p-3 bg-sky-50 border border-sky-200 rounded-xl text-xs text-sky-900 flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <Sparkles className="w-4 h-4 text-sky-600 shrink-0" />
@@ -1531,6 +1628,96 @@ export default function App() {
                 <EnglishSpeakingStudio lesson={currentLesson} />
               )}
 
+              {/* Lesson Module Switcher: Standard Practice vs. Dedicated Advanced Module */}
+              <div className="bg-white border border-slate-200 rounded-2xl p-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="grid grid-cols-3 gap-1.5 w-full sm:w-auto">
+                  <button
+                    type="button"
+                    onClick={() => setDifficultyFilter('all')}
+                    className={`px-3.5 py-2 text-xs font-semibold rounded-xl transition-colors cursor-pointer whitespace-nowrap ${
+                      difficultyFilter === 'all'
+                        ? 'bg-sky-600 text-white'
+                        : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Tất cả ({allCurrentLessonQuestions.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDifficultyFilter('basic')}
+                    className={`px-3.5 py-2 text-xs font-semibold rounded-xl transition-colors cursor-pointer whitespace-nowrap ${
+                      difficultyFilter === 'basic'
+                        ? 'bg-sky-600 text-white'
+                        : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Cơ bản ({allCurrentLessonQuestions.filter((q) => q.level === 'basic').length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDifficultyFilter('advanced')}
+                    className={`px-3.5 py-2 text-xs font-semibold rounded-xl transition-colors cursor-pointer whitespace-nowrap inline-flex items-center justify-center gap-1.5 ${
+                      difficultyFilter === 'advanced'
+                        ? 'bg-amber-600 text-white'
+                        : 'bg-amber-50 text-amber-900 hover:bg-amber-100'
+                    }`}
+                  >
+                    <Award className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Bài tập nâng cao ({currentLessonAdvancedQuestions.length})
+                    </span>
+                  </button>
+                </div>
+
+                {!previewMode && difficultyFilter !== 'advanced' && (
+                  <div className="px-2 text-xs text-slate-600 font-medium font-mono tabular-nums whitespace-nowrap">
+                    Nâng cao:{' '}
+                    <span className="font-bold text-amber-700">
+                      {
+                        currentLessonAdvancedQuestions.filter((q) =>
+                          completedIds.includes(q.id)
+                        ).length
+                      }
+                      /{currentLessonAdvancedQuestions.length}
+                    </span>{' '}
+                    câu
+                  </div>
+                )}
+              </div>
+
+              {difficultyFilter === 'advanced' ? (
+                <AdvancedPracticeModule
+                  lesson={currentLesson}
+                  questions={currentLessonAdvancedQuestions}
+                  completedIds={completedIds}
+                  previewMode={previewMode}
+                  showExpertLabels={showExpertLabels}
+                  generatingMore={generatingPractice}
+                  hasExtraGenerated={(extraQuestions[currentLesson.id] || []).some(
+                    (q) => q.level === 'advanced'
+                  )}
+                  bannerMessage={practiceBannerMsg}
+                  onDismissBanner={() => setPracticeBannerMsg(null)}
+                  onGenerateMore={() => handleGenerateExtraPractice('advanced')}
+                  onResetExtras={handleResetWeekQuestions}
+                  onOpenPrint={() =>
+                    openPrintModal(
+                      `Bài tập nâng cao · ${currentLesson.title}`,
+                      `${
+                        currentLesson.subject === 'math'
+                          ? 'Toán lớp 4 (Kết nối tri thức)'
+                          : currentLesson.subject === 'vietnamese'
+                            ? 'Tiếng Việt lớp 4 (Kết nối tri thức)'
+                            : 'Tiếng Anh lớp 4 (Global Success)'
+                      } · Chuyên đề nâng cao: ${currentLesson.topic}`,
+                      currentLessonAdvancedQuestions
+                    )
+                  }
+                  onBackToStandard={() => setDifficultyFilter('all')}
+                  onRecordAttempt={handleRecordAttempt}
+                />
+              ) : (
+                <>
               {/* Role-Aware Mode Toggle Banner */}
               {previewMode ? (
                 <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1696,6 +1883,39 @@ export default function App() {
                   ))
                 )}
               </div>
+
+              {/* Invitation Banner to launch the Lesson's Dedicated Advanced Module */}
+              <div className="bg-white border border-amber-200 rounded-2xl p-4 md:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-xs text-amber-800 font-semibold">
+                    <span>Modul Bài tập nâng cao</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">
+                      {currentLessonAdvancedQuestions.length} thử thách tư duy
+                    </span>
+                  </div>
+                  <p className="text-sm font-bold text-slate-900">
+                    Muốn thử sức với các dạng bài vận dụng cao của {currentLesson.title}?
+                  </p>
+                  <p className="text-xs text-slate-600">
+                    Luyện tập riêng các câu hỏi nâng cao có gợi ý từng bước, đổi số luyện thêm và
+                    in phiếu A4.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDifficultyFilter('advanced');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs md:text-sm font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-xl transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Award className="w-4 h-4" />
+                  <span>Vào Modul Bài tập nâng cao</span>
+                </button>
+              </div>
+                </>
+              )}
             </>
           )}
         </section>
@@ -2192,6 +2412,7 @@ export default function App() {
                       currentUser={currentUser}
                       onSaveWorksheet={handleSaveWorksheet}
                       onDeleteWorksheet={handleDeleteWorksheet}
+                      onRefreshFromCloud={handleRefreshWorksheetsFromCloud}
                       onRecordAttempt={handleRecordAttempt}
                       onOpenPrint={openPrintModal}
                     />

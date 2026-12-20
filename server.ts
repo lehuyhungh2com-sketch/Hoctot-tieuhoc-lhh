@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import express, { Request, Response } from 'express';
+import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import mammoth from 'mammoth';
@@ -1388,6 +1390,294 @@ Quy tắc BẮT BUỘC:
         err,
         'Không thể phân tích file tài liệu lúc này. Vui lòng thử lại sau giây lát!'
       );
+    }
+  });
+
+  // 7. Cross-device Worksheet Cloud Sync API (verified via Firebase ID Token)
+  const ALLOWED_FIREBASE_PROJECTS = new Set(
+    [
+      'gen-lang-client-0550166969',
+      'mindful-range-853bd',
+      process.env.FIREBASE_PROJECT_ID || '',
+    ].filter(Boolean)
+  );
+
+  let googleCertCache: { certs: Record<string, string>; expiresAt: number } = {
+    certs: {},
+    expiresAt: 0,
+  };
+
+  async function fetchGoogleSecureTokenCerts(forceRefresh = false): Promise<Record<string, string>> {
+    if (!forceRefresh && Date.now() < googleCertCache.expiresAt && Object.keys(googleCertCache.certs).length > 0) {
+      return googleCertCache.certs;
+    }
+    const resp = await fetch(
+      'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
+    );
+    if (!resp.ok) {
+      throw new Error('Không thể tải chứng chỉ xác thực Firebase.');
+    }
+    const certs = (await resp.json()) as Record<string, string>;
+    const cc = resp.headers.get('cache-control') || '';
+    const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+    const ttlMs = maxAgeMatch ? Math.max(300, Number(maxAgeMatch[1])) * 1000 : 3600 * 1000;
+    googleCertCache = {
+      certs,
+      expiresAt: Date.now() + ttlMs,
+    };
+    return certs;
+  }
+
+  function decodeBase64Url(input: string): Buffer {
+    const padded = input.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(input.length / 4) * 4, '=');
+    return Buffer.from(padded, 'base64');
+  }
+
+  async function verifyFirebaseBearerUid(req: Request): Promise<string | null> {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+    const token = authHeader.slice(7).trim();
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+
+    const [headerB64, payloadB64, sigB64] = parts;
+    let header: { alg?: string; kid?: string };
+    let payload: { aud?: string; iss?: string; exp?: number; iat?: number; sub?: string; user_id?: string };
+    try {
+      header = JSON.parse(decodeBase64Url(headerB64).toString('utf8'));
+      payload = JSON.parse(decodeBase64Url(payloadB64).toString('utf8'));
+    } catch {
+      return null;
+    }
+
+    if (header.alg !== 'RS256' || !header.kid) return null;
+    const aud = String(payload.aud || '');
+    if (!ALLOWED_FIREBASE_PROJECTS.has(aud)) return null;
+    if (payload.iss !== `https://securetoken.google.com/${aud}`) return null;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
+    if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) return null;
+    const uid = typeof payload.sub === 'string' && payload.sub ? payload.sub : payload.user_id;
+    if (!uid || typeof uid !== 'string' || uid.length > 128) return null;
+
+    let certs = await fetchGoogleSecureTokenCerts(false);
+    let certPem = certs[header.kid];
+    if (!certPem) {
+      certs = await fetchGoogleSecureTokenCerts(true);
+      certPem = certs[header.kid];
+    }
+    if (!certPem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const sigBuf = decodeBase64Url(sigB64);
+    const valid = verifier.verify(certPem, sigBuf);
+    return valid ? uid : null;
+  }
+
+  interface StoredWorksheetRecord {
+    id: string;
+    title: string;
+    subject: string;
+    summary?: string;
+    sourceFileName?: string;
+    createdAt: string;
+    updatedAt?: string;
+    questions: unknown[];
+  }
+
+  interface UserWorksheetBucket {
+    worksheets: StoredWorksheetRecord[];
+    deletedIds: string[];
+  }
+
+  const primaryStorePath = path.join(__dirname, '.data', 'worksheets-store.json');
+  const fallbackStorePath = '/tmp/hoctot4-worksheets-store.json';
+  let activeStorePath = primaryStorePath;
+  const worksheetStore = new Map<string, UserWorksheetBucket>();
+
+  function loadWorksheetStoreFromDisk() {
+    const candidates = [primaryStorePath, fallbackStorePath];
+    for (const filePath of candidates) {
+      try {
+        if (!fs.existsSync(filePath)) continue;
+        const raw = fs.readFileSync(filePath, 'utf8');
+        const parsed = JSON.parse(raw) as Record<string, UserWorksheetBucket>;
+        if (parsed && typeof parsed === 'object') {
+          for (const [uid, bucket] of Object.entries(parsed)) {
+            if (bucket && Array.isArray(bucket.worksheets)) {
+              worksheetStore.set(uid, {
+                worksheets: bucket.worksheets.slice(0, 60),
+                deletedIds: Array.isArray(bucket.deletedIds) ? bucket.deletedIds.slice(0, 120) : [],
+              });
+            }
+          }
+          activeStorePath = filePath;
+          return;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+  }
+
+  function persistWorksheetStoreToDisk() {
+    const obj: Record<string, UserWorksheetBucket> = {};
+    for (const [uid, bucket] of worksheetStore.entries()) {
+      obj[uid] = bucket;
+    }
+    const serialized = JSON.stringify(obj);
+    const pathsToTry = [activeStorePath, fallbackStorePath];
+    for (const target of pathsToTry) {
+      try {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        const tmpFile = `${target}.tmp`;
+        fs.writeFileSync(tmpFile, serialized, 'utf8');
+        fs.renameSync(tmpFile, target);
+        activeStorePath = target;
+        return;
+      } catch {
+        // fallback to /tmp if workspace dir is read-only
+      }
+    }
+  }
+
+  loadWorksheetStoreFromDisk();
+
+  function sanitizeIncomingWorksheet(raw: unknown): StoredWorksheetRecord | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id.trim().slice(0, 128) : '';
+    const title = typeof obj.title === 'string' ? obj.title.trim().slice(0, 200) : '';
+    const questions = Array.isArray(obj.questions) ? obj.questions.slice(0, 80) : [];
+    if (!id || !title || questions.length === 0) return null;
+
+    return {
+      id,
+      title,
+      subject:
+        obj.subject === 'math' || obj.subject === 'vietnamese' || obj.subject === 'english'
+          ? obj.subject
+          : 'math',
+      summary: typeof obj.summary === 'string' ? obj.summary.slice(0, 500) : undefined,
+      sourceFileName:
+        typeof obj.sourceFileName === 'string' ? obj.sourceFileName.slice(0, 200) : undefined,
+      createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : new Date().toISOString(),
+      updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date().toISOString(),
+      questions,
+    };
+  }
+
+  function getOrCreateUserBucket(uid: string): UserWorksheetBucket {
+    let bucket = worksheetStore.get(uid);
+    if (!bucket) {
+      bucket = { worksheets: [], deletedIds: [] };
+      worksheetStore.set(uid, bucket);
+    }
+    return bucket;
+  }
+
+  app.get('/api/worksheets', async (req: Request, res: Response) => {
+    try {
+      const uid = await verifyFirebaseBearerUid(req);
+      if (!uid) {
+        return res.status(401).json({ error: 'Phiên đăng nhập không hợp lệ để đồng bộ phiếu.' });
+      }
+      const bucket = getOrCreateUserBucket(uid);
+      return res.json({
+        worksheets: bucket.worksheets,
+        deletedIds: bucket.deletedIds,
+      });
+    } catch {
+      return res.status(500).json({ error: 'Không thể tải danh sách phiếu từ máy chủ.' });
+    }
+  });
+
+  app.post('/api/worksheets', async (req: Request, res: Response) => {
+    try {
+      const uid = await verifyFirebaseBearerUid(req);
+      if (!uid) {
+        return res.status(401).json({ error: 'Phiên đăng nhập không hợp lệ để đồng bộ phiếu.' });
+      }
+      const body = (req.body ?? {}) as { worksheet?: unknown; worksheets?: unknown[] };
+      const incomingRaw = Array.isArray(body.worksheets)
+        ? body.worksheets
+        : body.worksheet
+          ? [body.worksheet]
+          : [];
+      const incoming = incomingRaw
+        .map(sanitizeIncomingWorksheet)
+        .filter((w): w is StoredWorksheetRecord => w !== null);
+
+      const bucket = getOrCreateUserBucket(uid);
+      const map = new Map<string, StoredWorksheetRecord>();
+      for (const existing of bucket.worksheets) {
+        map.set(existing.id, existing);
+      }
+      const incomingIds = new Set<string>();
+      for (const ws of incoming) {
+        incomingIds.add(ws.id);
+        map.set(ws.id, ws);
+      }
+      bucket.deletedIds = bucket.deletedIds.filter((id) => !incomingIds.has(id));
+      bucket.worksheets = Array.from(map.values())
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+        .slice(0, 60);
+
+      persistWorksheetStoreToDisk();
+      return res.json({
+        ok: true,
+        worksheets: bucket.worksheets,
+        deletedIds: bucket.deletedIds,
+      });
+    } catch {
+      return res.status(500).json({ error: 'Không thể lưu phiếu bài tập lên máy chủ.' });
+    }
+  });
+
+  app.patch('/api/worksheets/:id', async (req: Request, res: Response) => {
+    try {
+      const uid = await verifyFirebaseBearerUid(req);
+      if (!uid) {
+        return res.status(401).json({ error: 'Phiên đăng nhập không hợp lệ.' });
+      }
+      const id = String(req.params.id || '').trim();
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 200) : '';
+      if (!id || !title) {
+        return res.status(400).json({ error: 'Thiếu tên phiếu mới.' });
+      }
+      const bucket = getOrCreateUserBucket(uid);
+      bucket.worksheets = bucket.worksheets.map((ws) =>
+        ws.id === id ? { ...ws, title, updatedAt: new Date().toISOString() } : ws
+      );
+      persistWorksheetStoreToDisk();
+      return res.json({ ok: true });
+    } catch {
+      return res.status(500).json({ error: 'Không thể đổi tên phiếu.' });
+    }
+  });
+
+  app.delete('/api/worksheets/:id', async (req: Request, res: Response) => {
+    try {
+      const uid = await verifyFirebaseBearerUid(req);
+      if (!uid) {
+        return res.status(401).json({ error: 'Phiên đăng nhập không hợp lệ.' });
+      }
+      const id = String(req.params.id || '').trim();
+      if (!id) {
+        return res.status(400).json({ error: 'Thiếu mã phiếu cần xóa.' });
+      }
+      const bucket = getOrCreateUserBucket(uid);
+      bucket.worksheets = bucket.worksheets.filter((ws) => ws.id !== id);
+      if (!bucket.deletedIds.includes(id)) {
+        bucket.deletedIds = [id, ...bucket.deletedIds].slice(0, 120);
+      }
+      persistWorksheetStoreToDisk();
+      return res.json({ ok: true });
+    } catch {
+      return res.status(500).json({ error: 'Không thể xóa phiếu.' });
     }
   });
 

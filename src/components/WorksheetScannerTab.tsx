@@ -9,6 +9,7 @@ import {
   FolderOpen,
   Loader2,
   Printer,
+  RefreshCw,
   Send,
   Sparkles,
   Trash2,
@@ -33,8 +34,9 @@ interface WorksheetScannerTabProps {
   worksheets: ScannedWorksheet[];
   completedIds: string[];
   currentUser?: UserAccount | null;
-  onSaveWorksheet: (ws: ScannedWorksheet) => void;
+  onSaveWorksheet: (ws: ScannedWorksheet) => Promise<boolean> | void;
   onDeleteWorksheet: (id: string) => void;
+  onRefreshFromCloud?: () => Promise<void>;
   onRecordAttempt: (params: {
     question: Question;
     studentAnswer: string;
@@ -57,6 +59,7 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
   currentUser,
   onSaveWorksheet,
   onDeleteWorksheet,
+  onRefreshFromCloud,
   onRecordAttempt,
   onOpenPrint,
 }) => {
@@ -67,8 +70,10 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
   const [isDragging, setIsDragging] = useState(false);
 
   const [scanning, setScanning] = useState(false);
+  const [syncingCloud, setSyncingCloud] = useState(false);
   const [cloningId, setCloningId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [activeWorksheetId, setActiveWorksheetId] = useState<string | null>(worksheets[0]?.id ?? null);
 
   // Quick publish worksheet to class contest state (for Teacher / Admin)
@@ -102,21 +107,41 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
     if (!preparedFile || scanning) return;
     setScanning(true);
     setErrorMsg(null);
+    setSyncNotice(null);
     try {
       const newWs = await parseTeacherFileOnServer({
         prepared: preparedFile,
         subjectHint,
         mode: 'worksheet',
       });
-      onSaveWorksheet(newWs);
+      const synced = await Promise.resolve(onSaveWorksheet(newWs));
       setActiveWorksheetId(newWs.id);
       setPreparedFile(null);
       setPublishNotice(null);
       setShowPublishBox(false);
+      setSyncNotice(
+        synced === false
+          ? 'Đã tạo phiếu trên máy này nhưng chưa đồng bộ lên đám mây.'
+          : 'Đã lưu & đồng bộ phiếu lên tài khoản đám mây để mở trên máy khác.'
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Lỗi kết nối AI khi phân tích file.');
     } finally {
       setScanning(false);
+    }
+  };
+
+  const handleManualSync = async () => {
+    if (!onRefreshFromCloud || syncingCloud) return;
+    setSyncingCloud(true);
+    setErrorMsg(null);
+    try {
+      await onRefreshFromCloud();
+      setSyncNotice('Đã cập nhật danh sách phiếu mới nhất từ tài khoản đám mây.');
+    } catch {
+      setErrorMsg('Chưa thể đồng bộ lúc này. Vui lòng thử lại.');
+    } finally {
+      setSyncingCloud(false);
     }
   };
 
@@ -139,7 +164,7 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
         throw new Error(data.error || 'Không thể sinh bộ đề tương tự.');
       }
       const cloned: ScannedWorksheet = data.worksheet;
-      onSaveWorksheet(cloned);
+      await Promise.resolve(onSaveWorksheet(cloned));
       setActiveWorksheetId(cloned.id);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Lỗi kết nối AI khi sinh bộ đề mới.');
@@ -379,12 +404,31 @@ export const WorksheetScannerTab: React.FC<WorksheetScannerTabProps> = ({
 
         {/* Saved Worksheets Library */}
         <div className="bg-white border border-slate-200 rounded-2xl p-5">
-          <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center justify-between gap-2 mb-3">
             <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
               <FolderOpen className="w-4 h-4 text-sky-600" />
               Kho phiếu đã lưu ({worksheets.length})
             </h3>
+            {onRefreshFromCloud && (
+              <button
+                type="button"
+                onClick={handleManualSync}
+                disabled={syncingCloud}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-lg cursor-pointer disabled:opacity-60"
+                title="Đồng bộ phiếu đã tải lên từ máy khác"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingCloud ? 'animate-spin' : ''}`} />
+                <span>{syncingCloud ? 'Đang đồng bộ...' : 'Đồng bộ'}</span>
+              </button>
+            )}
           </div>
+
+          {syncNotice && (
+            <div className="mb-3 p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-start gap-2 text-xs text-emerald-900">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <span>{syncNotice}</span>
+            </div>
+          )}
 
           {worksheets.length === 0 ? (
             <p className="text-sm text-slate-500 py-4 text-center">
