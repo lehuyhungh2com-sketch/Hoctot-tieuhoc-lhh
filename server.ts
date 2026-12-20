@@ -13,9 +13,28 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const MODEL_NAME = 'gemini-4-hydrogen';
 const FAST_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+const HELIUM_FALLBACK_MODEL = 'gemini-helium';
 
-function getAiClient(timeoutMs?: number): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+function getConfiguredApiKeys(): string[] {
+  const candidates = [
+    process.env.GEMINI_API_KEY,
+    process.env.GEMINI_BACKUP_API_KEY,
+    process.env.GEMINI_API_KEY_BACKUP,
+  ];
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const candidate of candidates) {
+    const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      keys.push(trimmed);
+    }
+  }
+  return keys;
+}
+
+function getAiClient(timeoutMs?: number, apiKeyOverride?: string): GoogleGenAI {
+  const apiKey = apiKeyOverride || getConfiguredApiKeys()[0];
   if (!apiKey) {
     throw new Error('MISSING_API_KEY');
   }
@@ -47,41 +66,53 @@ async function generateContentWithFallback(params: {
   contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'];
   config?: Parameters<GoogleGenAI['models']['generateContent']>[0]['config'];
 }) {
-  const ai = getAiClient();
-  const useFallbackFirst = Date.now() < hydrogenRateLimitedUntil;
-  const primaryModel = useFallbackFirst ? FAST_FALLBACK_MODEL : MODEL_NAME;
+  const apiKeys = getConfiguredApiKeys();
+  if (apiKeys.length === 0) {
+    throw new Error('MISSING_API_KEY');
+  }
 
-  try {
-    return await ai.models.generateContent({
-      model: primaryModel,
-      contents: params.contents,
-      config: params.config,
-    });
-  } catch (err) {
-    if (isAuthError(err)) throw err;
-    if (primaryModel === MODEL_NAME) {
-      if (isRateLimitError(err)) {
-        hydrogenRateLimitedUntil = Date.now() + 6 * 60 * 60 * 1000;
-        console.log(`[Gemini generateContent] ${MODEL_NAME} rate-limited, switching to ${FAST_FALLBACK_MODEL}.`);
-      } else {
+  let lastError: unknown = null;
+
+  for (let keyIdx = 0; keyIdx < apiKeys.length; keyIdx += 1) {
+    const apiKey = apiKeys[keyIdx];
+    const ai = getAiClient(undefined, apiKey);
+    const useFallbackFirst = Date.now() < hydrogenRateLimitedUntil;
+    const modelsToTry = useFallbackFirst
+      ? [FAST_FALLBACK_MODEL, HELIUM_FALLBACK_MODEL]
+      : [MODEL_NAME, FAST_FALLBACK_MODEL, HELIUM_FALLBACK_MODEL];
+
+    for (let mIdx = 0; mIdx < modelsToTry.length; mIdx += 1) {
+      const model = modelsToTry[mIdx];
+      const modelConfig =
+        model === FAST_FALLBACK_MODEL && params.config
+          ? { ...params.config, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+          : model === HELIUM_FALLBACK_MODEL && params.config
+            ? { ...params.config, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : params.config;
+
+      try {
+        return await ai.models.generateContent({
+          model,
+          contents: params.contents,
+          config: modelConfig,
+        });
+      } catch (err) {
+        lastError = err;
+        if (isAuthError(err)) {
+          console.log(`[Gemini generateContent] Key #${keyIdx + 1} auth failed, checking backup key if available.`);
+          break;
+        }
+        if (model === MODEL_NAME && isRateLimitError(err)) {
+          hydrogenRateLimitedUntil = Date.now() + 6 * 60 * 60 * 1000;
+        }
         console.log(
-          `[Gemini generateContent] ${MODEL_NAME} unavailable, switching to ${FAST_FALLBACK_MODEL}.`
+          `[Gemini generateContent] Key #${keyIdx + 1} model ${model} failed (${isRateLimitError(err) ? 'rate-limit' : 'unavailable'}), trying next fallback.`
         );
       }
-      const fallbackConfig = params.config
-        ? {
-            ...params.config,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-          }
-        : undefined;
-      return await ai.models.generateContent({
-        model: FAST_FALLBACK_MODEL,
-        contents: params.contents,
-        config: fallbackConfig,
-      });
     }
-    throw err;
   }
+
+  throw lastError || new Error('GEMINI_UNAVAILABLE');
 }
 
 function classifyAiError(error: unknown, fallbackMsg: string): { status: number; message: string } {
@@ -95,14 +126,14 @@ function classifyAiError(error: unknown, fallbackMsg: string): { status: number;
     return {
       status: 403,
       message:
-        'Chưa cấu hình hoặc khóa API Gemini không hợp lệ. Vui lòng kiểm tra trong mục Settings > Secrets.',
+        'Chưa cấu hình hoặc khóa API Gemini không hợp lệ. Vui lòng kiểm tra GEMINI_API_KEY / GEMINI_BACKUP_API_KEY trong mục Settings > Secrets.',
     };
   }
-  if (errMsg.includes('RESOURCE_EXHAUSTED') || errMsg.includes('429')) {
+  if (errMsg.includes('RESOURCE_EXHAUSTED') || errMsg.includes('429') || errMsg.includes('Rate limit')) {
     return {
       status: 429,
       message:
-        'Hệ thống AI đang tạm hết lượt miễn phí trong phút này. Hãy chờ khoảng 1 phút rồi thử lại nhé!',
+        'Hệ thống AI đang tạm hết hạn mức lượt gọi miễn phí (429). Phụ huynh có thể chờ một lát hoặc thêm khóa dự phòng GEMINI_BACKUP_API_KEY trong Settings > Secrets.',
     };
   }
   if (
@@ -756,6 +787,7 @@ ${sampleList}`;
 
   interface PreparedParseInput {
     interactionInput: InteractionPart[];
+    rawExtractedTexts: string[];
     safeFileName: string;
     pageCount: number;
     subjectHint: unknown;
@@ -812,14 +844,231 @@ ${sampleList}`;
     required: ['title', 'subject', 'questions'],
   };
 
-  async function prepareParseInput(body: Record<string, unknown>): Promise<PreparedParseInput> {
-    if (!process.env.GEMINI_API_KEY) {
-      throw new ParseInputValidationError(
-        403,
-        'Chưa cấu hình hoặc khóa API Gemini không hợp lệ. Vui lòng kiểm tra trong mục Settings > Secrets.'
-      );
+  function detectSubjectFromRawText(rawText: string, subjectHint: unknown): Subject {
+    if (subjectHint === 'math' || subjectHint === 'vietnamese' || subjectHint === 'english') {
+      return subjectHint;
+    }
+    const lower = rawText.toLowerCase();
+    if (
+      /\b(tiếng anh|english|unit \d+|fill in the blank|choose the correct|what is|how many|where are|listen and)\b/i.test(
+        lower
+      )
+    ) {
+      return 'english';
+    }
+    if (
+      /\b(tiếng việt|chính tả|luyện từ và câu|tập làm văn|từ láy|từ ghép|nhân hóa|so sánh|đọc hiểu|tìm từ|đặt câu|danh từ|động từ|tính từ)\b/i.test(
+        lower
+      )
+    ) {
+      return 'vietnamese';
+    }
+    return 'math';
+  }
+
+  function parseExtractedTextFallback(params: {
+    rawText: string;
+    subjectHint: unknown;
+    safeFileName: string;
+    customTitle: unknown;
+  }): Record<string, unknown> | null {
+    const normalizedText = params.rawText.replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ').trim();
+    if (normalizedText.length < 10) return null;
+
+    const subject = detectSubjectFromRawText(normalizedText, params.subjectHint);
+
+    // Split optional answer key section at bottom
+    const answerKeySplit = normalizedText.split(
+      /\n\s*(?:ĐÁP ÁN|HƯỚNG DẪN CHẤM|ANSWER KEY|Đáp án tham khảo)\s*[:\-]?\s*\n/i
+    );
+    const bodyText = answerKeySplit[0] || normalizedText;
+    const answerKeySection = answerKeySplit.slice(1).join('\n');
+
+    const answerKeyMap = new Map<number, string>();
+    if (answerKeySection) {
+      const keyLines = answerKeySection.split('\n').map((l) => l.trim()).filter(Boolean);
+      for (const line of keyLines) {
+        const m = line.match(/^(?:Câu|Bài|Question)?\s*(\d+)\s*[.):\-–]\s*(.+)$/i);
+        if (m) {
+          answerKeyMap.set(Number(m[1]), m[2].trim());
+        }
+      }
     }
 
+    const lines = bodyText.split('\n').map((l) => l.trim()).filter(Boolean);
+
+    type RawBlock = { num: number | null; lines: string[] };
+    const blocks: RawBlock[] = [];
+    let currentBlock: RawBlock | null = null;
+
+    const isSectionHeader = (line: string) =>
+      /^(?:PHẦN|Phần|I+|V|X)\s*[.:\-)]/i.test(line) &&
+      !/^(?:Câu|Bài|Question)\s*\d+/i.test(line);
+
+    const matchQuestionStart = (line: string): { num: number; rest: string } | null => {
+      const explicit = line.match(/^(?:Câu|Bài|Question)\s*(\d+)\s*[.):\-–]?\s*(.*)$/i);
+      if (explicit) {
+        return { num: Number(explicit[1]), rest: explicit[2].trim() };
+      }
+      const numbered = line.match(/^(\d{1,2})\s*[.)]\s+(.+)$/);
+      if (numbered) {
+        return { num: Number(numbered[1]), rest: numbered[2].trim() };
+      }
+      return null;
+    };
+
+    for (const line of lines) {
+      if (isSectionHeader(line)) continue;
+      const startMatch = matchQuestionStart(line);
+      if (startMatch) {
+        if (currentBlock && currentBlock.lines.length > 0) {
+          blocks.push(currentBlock);
+        }
+        currentBlock = {
+          num: startMatch.num,
+          lines: startMatch.rest ? [startMatch.rest] : [],
+        };
+      } else if (currentBlock) {
+        currentBlock.lines.push(line);
+      }
+    }
+    if (currentBlock && currentBlock.lines.length > 0) {
+      blocks.push(currentBlock);
+    }
+
+    // Fallback if document didn't use Câu/Bài/1. headers
+    if (blocks.length === 0) {
+      const nonHeaderLines = lines.filter((l) => !isSectionHeader(l) && l.length >= 6);
+      for (let i = 0; i < Math.min(nonHeaderLines.length, 25); i += 1) {
+        blocks.push({ num: i + 1, lines: [nonHeaderLines[i]] });
+      }
+    }
+
+    const extractInlineOptions = (text: string): { cleanText: string; options: string[]; starIdx: number } => {
+      // Match patterns like "A. foo B. bar C. baz D. qux" or multiline A./B./C./D.
+      const optionTokenRegex = /(?:^|\s)([A-Da-d])\s*[.)]\s+/g;
+      const matches: Array<{ letter: string; idx: number; endIdx: number }> = [];
+      let m: RegExpExecArray | null;
+      while ((m = optionTokenRegex.exec(text)) !== null) {
+        matches.push({ letter: m[1].toUpperCase(), idx: m.index, endIdx: m.index + m[0].length });
+      }
+
+      // Only treat as MCQ options if starts with A and has >= 2 sequential letters
+      const firstAIdx = matches.findIndex((item) => item.letter === 'A');
+      if (firstAIdx === -1) return { cleanText: text, options: [], starIdx: -1 };
+      const seq = matches.slice(firstAIdx);
+      if (seq.length < 2) return { cleanText: text, options: [], starIdx: -1 };
+
+      const cleanText = text.slice(0, seq[0].idx).trim();
+      const options: string[] = [];
+      let starIdx = -1;
+      for (let i = 0; i < seq.length; i += 1) {
+        const start = seq[i].endIdx;
+        const end = i + 1 < seq.length ? seq[i + 1].idx : text.length;
+        let opt = text.slice(start, end).trim();
+        if (/\*|\(đúng\)|\(correct\)/i.test(opt)) {
+          starIdx = options.length;
+          opt = opt.replace(/\*|\(đúng\)|\(correct\)/gi, '').trim();
+        }
+        if (opt) options.push(opt);
+      }
+
+      return { cleanText, options, starIdx };
+    };
+
+    const parsedQuestions: Array<Record<string, unknown>> = [];
+
+    for (let idx = 0; idx < blocks.length && parsedQuestions.length < 30; idx += 1) {
+      const blk = blocks[idx];
+      let inlineAnswer = '';
+      const filteredLines: string[] = [];
+
+      for (const l of blk.lines) {
+        const ansLine = l.match(/^(?:Đáp án|Trả lời|Key|Answer)\s*[:\-–]\s*(.+)$/i);
+        if (ansLine) {
+          inlineAnswer = ansLine[1].trim();
+        } else {
+          filteredLines.push(l);
+        }
+      }
+
+      const joined = filteredLines.join('\n').trim();
+      if (!joined) continue;
+
+      const { cleanText, options, starIdx } = extractInlineOptions(joined);
+      const uniqueOpts = Array.from(new Set(options));
+      const isMcq = uniqueOpts.length >= 2;
+      const promptStr = (cleanText || joined).trim();
+      if (!promptStr) continue;
+
+      const mappedKey = blk.num !== null ? answerKeyMap.get(blk.num) || '' : '';
+      let finalAnswer = inlineAnswer || mappedKey;
+
+      if (isMcq) {
+        if (finalAnswer) {
+          const letterMatch = finalAnswer.match(/^([A-Da-d])(?:[.):\-\s]|$)/);
+          if (letterMatch) {
+            const optIdx = letterMatch[1].toUpperCase().charCodeAt(0) - 65;
+            if (optIdx >= 0 && optIdx < uniqueOpts.length) {
+              finalAnswer = uniqueOpts[optIdx];
+            }
+          } else {
+            const matchedOpt = uniqueOpts.find(
+              (o) => o.toLowerCase() === finalAnswer.toLowerCase()
+            );
+            finalAnswer = matchedOpt || uniqueOpts[0];
+          }
+        } else if (starIdx >= 0 && starIdx < uniqueOpts.length) {
+          finalAnswer = uniqueOpts[starIdx];
+        } else {
+          finalAnswer = uniqueOpts[0];
+        }
+      }
+
+      parsedQuestions.push({
+        id: `file-local-${Date.now()}-${idx}`,
+        subject,
+        topic: 'Phiếu bài tập của cô',
+        level: 'basic' as const,
+        cognitiveLevel: 2 as const,
+        part: isMcq ? ('trac_nghiem' as const) : ('tu_luan' as const),
+        type: isMcq ? ('mcq' as const) : ('fill' as const),
+        prompt: promptStr,
+        options: isMcq ? uniqueOpts : undefined,
+        answer: finalAnswer,
+        hint:
+          subject === 'english'
+            ? 'Con đọc kỹ câu hỏi, chú ý từ khóa và ngữ pháp trong câu để làm bài nhé!'
+            : subject === 'vietnamese'
+              ? 'Con đọc kỹ yêu cầu đề bài, chú ý chính tả và dấu câu khi trả lời nhé!'
+              : 'Con đọc kỹ đề bài, xác định dữ kiện đã cho và tính từng bước thật cẩn thận nhé!',
+        explanation: finalAnswer
+          ? `Đáp án tham khảo từ tài liệu: ${finalAnswer}.`
+          : 'Tài liệu Word không đính kèm đáp án sẵn. Con làm bài rồi bấm kiểm tra hoặc nhờ bố mẹ đối chiếu nhé!',
+        isAiGenerated: false,
+      });
+    }
+
+    if (parsedQuestions.length === 0) return null;
+
+    const customTitleClean =
+      typeof params.customTitle === 'string' && params.customTitle.trim()
+        ? params.customTitle.trim().slice(0, 160)
+        : '';
+    const defaultTitle = params.safeFileName.replace(/\.[^.]+$/, '') || 'Phiếu bài tập của cô';
+
+    return {
+      id: `ws-file-${Date.now()}`,
+      title: customTitleClean || defaultTitle,
+      subject,
+      summary: `Trích xuất trực tiếp từ "${params.safeFileName}" (${parsedQuestions.length} câu hỏi).`,
+      sourceFileName: params.safeFileName,
+      createdAt: new Date().toISOString(),
+      questions: parsedQuestions,
+    };
+  }
+
+  async function prepareParseInput(body: Record<string, unknown>): Promise<PreparedParseInput> {
     const { fileBase64, fileName, mimeType, files, subjectHint, mode, customTitle } = body ?? {};
 
     type IncomingFileItem = { fileBase64: string; fileName: string; mimeType: string };
@@ -853,6 +1102,7 @@ ${sampleList}`;
 
     type FileKind = 'docx' | 'pdf' | 'txt' | 'image';
     const contentParts: InteractionPart[] = [];
+    const rawExtractedTexts: string[] = [];
     const safeNames: string[] = [];
     let totalDecodedBytes = 0;
 
@@ -924,7 +1174,7 @@ ${sampleList}`;
           const result = await mammoth.extractRawText({ buffer });
           extractedText = (result.value || '').replace(/\r\n/g, '\n').trim();
 
-          if (extractedText.length < 40) {
+          if (extractedText.length < 150) {
             await mammoth.convertToHtml(
               { buffer },
               {
@@ -961,6 +1211,7 @@ ${sampleList}`;
         }
 
         if (extractedText.length >= 10) {
+          rawExtractedTexts.push(extractedText.slice(0, 35000));
           contentParts.push({
             type: 'text',
             text: `--- NỘI DUNG TÀI LIỆU WORD "${safeName}" ---\n${extractedText.slice(0, 35000)}`,
@@ -978,6 +1229,7 @@ ${sampleList}`;
         if (extractedText.length < 10) {
           throw new ParseInputValidationError(422, 'File văn bản (.txt) không có đủ nội dung câu hỏi.');
         }
+        rawExtractedTexts.push(extractedText.slice(0, 35000));
         contentParts.push({
           type: 'text',
           text: `--- NỘI DUNG TÀI LIỆU VĂN BẢN "${safeName}" ---\n${extractedText.slice(0, 35000)}`,
@@ -995,6 +1247,13 @@ ${sampleList}`;
           data: pureBase64,
         });
       }
+    }
+
+    if (getConfiguredApiKeys().length === 0 && rawExtractedTexts.length === 0) {
+      throw new ParseInputValidationError(
+        403,
+        'Chưa cấu hình hoặc khóa API Gemini không hợp lệ. Vui lòng kiểm tra trong mục Settings > Secrets.'
+      );
     }
 
     const safeFileName = safeNames.join(', ').slice(0, 140);
@@ -1039,6 +1298,7 @@ Quy tắc BẮT BUỘC:
 
     return {
       interactionInput: [...contentParts, { type: 'text', text: baseInstruction }],
+      rawExtractedTexts,
       safeFileName,
       pageCount: safeNames.length,
       subjectHint,
@@ -1051,11 +1311,12 @@ Quy tắc BẮT BUỘC:
     onStage?: (stage: string) => void
   ): Promise<Record<string, unknown>> {
     const callModelWithTimeout = async (
+      apiKey: string,
       model: string,
       thinkingLevel: 'minimal' | 'low',
       timeoutMs: number
     ) => {
-      const scopedAi = getAiClient(timeoutMs);
+      const scopedAi = getAiClient(timeoutMs, apiKey);
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([
@@ -1082,48 +1343,82 @@ Quy tắc BẮT BUỘC:
       }
     };
 
-    const modelAttempts: Array<{ model: string; thinking: 'minimal' | 'low'; timeoutMs: number; label: string }> = [
+    const apiKeys = getConfiguredApiKeys();
+    const modelPlans: Array<{ model: string; thinking: 'minimal' | 'low'; timeoutMs: number; label: string }> = [
       {
         model: FAST_FALLBACK_MODEL,
         thinking: 'minimal',
-        timeoutMs: 85000,
+        timeoutMs: 75000,
         label: `Đang đọc ${prepared.pageCount} trang tài liệu và trích xuất câu hỏi...`,
       },
       {
-        model: FAST_FALLBACK_MODEL,
-        thinking: 'minimal',
-        timeoutMs: 85000,
-        label: 'Đang thử đọc lại để hoàn tất chuẩn hóa bài tập...',
+        model: HELIUM_FALLBACK_MODEL,
+        thinking: 'low',
+        timeoutMs: 75000,
+        label: 'Đang chuyển mô hình AI dự phòng để đọc tài liệu...',
       },
+      ...(Date.now() >= hydrogenRateLimitedUntil
+        ? [
+            {
+              model: MODEL_NAME,
+              thinking: 'low' as const,
+              timeoutMs: 75000,
+              label: 'Đang thử đọc lại bằng mô hình phân tích sâu...',
+            },
+          ]
+        : []),
     ];
 
     let interaction: Awaited<ReturnType<typeof callModelWithTimeout>> | null = null;
-    let lastError: unknown = null;
+    let lastError: unknown = apiKeys.length === 0 ? new Error('MISSING_API_KEY') : null;
 
-    for (let attemptIdx = 0; attemptIdx < modelAttempts.length; attemptIdx += 1) {
-      const attempt = modelAttempts[attemptIdx];
-      onStage?.(attempt.label);
-      try {
-        interaction = await callModelWithTimeout(
-          attempt.model,
-          attempt.thinking,
-          attempt.timeoutMs
-        );
-        if (interaction?.output_text && interaction.output_text.trim().length > 2) {
-          break;
-        }
-      } catch (err) {
-        lastError = err;
-        if (isAuthError(err)) {
-          throw err;
-        }
-        if (attemptIdx < modelAttempts.length - 1) {
-          await new Promise((r) => setTimeout(r, 800));
+    keyLoop: for (let keyIdx = 0; keyIdx < apiKeys.length; keyIdx += 1) {
+      const apiKey = apiKeys[keyIdx];
+      for (let planIdx = 0; planIdx < modelPlans.length; planIdx += 1) {
+        const plan = modelPlans[planIdx];
+        const keyNote = keyIdx > 0 ? ' (dùng khóa dự phòng)' : '';
+        onStage?.(`${plan.label}${keyNote}`);
+        try {
+          const candidate = await callModelWithTimeout(
+            apiKey,
+            plan.model,
+            plan.thinking,
+            plan.timeoutMs
+          );
+          if (candidate?.output_text && candidate.output_text.trim().length > 2) {
+            interaction = candidate;
+            break keyLoop;
+          }
+        } catch (err) {
+          lastError = err;
+          if (plan.model === MODEL_NAME && isRateLimitError(err)) {
+            hydrogenRateLimitedUntil = Date.now() + 6 * 60 * 60 * 1000;
+          }
+          if (isAuthError(err)) {
+            console.log(`[parse-file] Key #${keyIdx + 1} auth failed, switching to next key if available.`);
+            break;
+          }
+          console.log(
+            `[parse-file] Key #${keyIdx + 1} ${plan.model} failed (${err instanceof Error ? err.message : String(err)})`
+          );
+          await new Promise((r) => setTimeout(r, 500));
         }
       }
     }
 
     if (!interaction) {
+      if (prepared.rawExtractedTexts.length > 0) {
+        onStage?.('AI đang hết hạn mức hoặc bận — đang trích xuất trực tiếp từ nội dung Word/Text...');
+        const localFallback = parseExtractedTextFallback({
+          rawText: prepared.rawExtractedTexts.join('\n\n'),
+          subjectHint: prepared.subjectHint,
+          safeFileName: prepared.safeFileName,
+          customTitle: prepared.customTitle,
+        });
+        if (localFallback) {
+          return localFallback;
+        }
+      }
       throw lastError || new Error('PARSE_TIMEOUT');
     }
 
@@ -1147,6 +1442,17 @@ Quy tắc BẮT BUỘC:
     try {
       parsed = JSON.parse(rawOutput);
     } catch {
+      if (prepared.rawExtractedTexts.length > 0) {
+        const localFallback = parseExtractedTextFallback({
+          rawText: prepared.rawExtractedTexts.join('\n\n'),
+          subjectHint: prepared.subjectHint,
+          safeFileName: prepared.safeFileName,
+          customTitle: prepared.customTitle,
+        });
+        if (localFallback) {
+          return localFallback;
+        }
+      }
       throw new ParseInputValidationError(
         502,
         'AI trả về định dạng chưa chuẩn khi đọc tài liệu. Vui lòng bấm thử lại nhé!'
