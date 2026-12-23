@@ -1,8 +1,9 @@
 import 'dotenv/config';
-import express, { Request, Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import mammoth from 'mammoth';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
@@ -225,6 +226,22 @@ function normalizeCacheKeyPart(val: unknown): string {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (!err) return next();
+    const typedErr = err as { status?: number; statusCode?: number; type?: string; message?: string };
+    if (req.path.startsWith('/api/')) {
+      const code = typedErr.status || typedErr.statusCode || 400;
+      if (code === 413 || typedErr.type === 'entity.too.large') {
+        return res.status(413).json({
+          error: 'Dung lượng tệp tải lên vượt quá giới hạn 25MB. Phụ huynh hãy chọn tệp nhẹ hơn hoặc tách bớt trang nhé!',
+        });
+      }
+      return res.status(code >= 400 && code < 600 ? code : 400).json({
+        error: 'Dữ liệu gửi lên máy chủ không hợp lệ. Vui lòng thử tải lại tệp nhé!',
+      });
+    }
+    return next(err);
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });
@@ -1091,14 +1108,163 @@ ${sampleList}`;
       );
     }
 
-    const sanitizeName = (raw: unknown) =>
-      typeof raw === 'string'
-        ? raw
-            .replace(/[/\\:*?"<>|\x00-\x1f]/g, ' ')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 120) || 'tai-lieu-cua-co'
-        : 'tai-lieu-cua-co';
+    const sanitizeName = (raw: unknown) => {
+      if (typeof raw !== 'string') return 'tai-lieu-cua-co';
+      const cleaned = raw
+        .replace(/[/\\:*?"<>|\x00-\x1f]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!cleaned) return 'tai-lieu-cua-co';
+      if (cleaned.length <= 120) return cleaned;
+      const ext = path.extname(cleaned);
+      if (ext && ext.length <= 10) {
+        return `${cleaned.slice(0, 120 - ext.length)}${ext}`;
+      }
+      return cleaned.slice(0, 120);
+    };
+
+    const decodeXmlEntities = (s: string) =>
+      s
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+          const cp = parseInt(hex, 16);
+          return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+        })
+        .replace(/&#(\d+);/g, (_, dec) => {
+          const cp = parseInt(dec, 10);
+          return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+        });
+
+    const extractXmlParagraphText = (xml: string): string => {
+      const normalized = xml
+        .replace(/<w:tab\b[^>]*\/>/g, ' ')
+        .replace(/<w:(?:br|cr)\b[^>]*\/>/g, '\n')
+        .replace(/<\/w:tc>/g, ' | ')
+        .replace(/<\/w:(?:p|tr)>/g, '\n');
+      const chunks: string[] = [];
+      const tokenRe = /<(?:w:t|m:t|w:delText|w:instrText)\b[^>]*>([\s\S]*?)<\/(?:w:t|m:t|w:delText|w:instrText)>|(\n)|(\s\|\s)/g;
+      let match: RegExpExecArray | null;
+      while ((match = tokenRe.exec(normalized)) !== null) {
+        if (match[1] !== undefined) {
+          chunks.push(decodeXmlEntities(match[1]));
+        } else if (match[2]) {
+          chunks.push('\n');
+        } else if (match[3]) {
+          chunks.push(' | ');
+        }
+      }
+      return chunks
+        .join('')
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    };
+
+    const extractDocxXmlFallback = (buf: Buffer): string => {
+      try {
+        // Locate End of Central Directory (EOCD) signature 0x06054b50
+        let eocdOffset = -1;
+        const minOffset = Math.max(0, buf.length - 65557);
+        for (let i = buf.length - 22; i >= minOffset; i -= 1) {
+          if (buf.readUInt32LE(i) === 0x06054b50) {
+            eocdOffset = i;
+            break;
+          }
+        }
+        if (eocdOffset === -1) return '';
+
+        const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+        const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+        let pos = cdOffset;
+        const xmlParts: Array<{ name: string; text: string }> = [];
+
+        for (let idx = 0; idx < totalEntries && pos + 46 <= buf.length; idx += 1) {
+          if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+          const compressionMethod = buf.readUInt16LE(pos + 10);
+          const compressedSize = buf.readUInt32LE(pos + 20);
+          const nameLen = buf.readUInt16LE(pos + 28);
+          const extraLen = buf.readUInt16LE(pos + 30);
+          const commentLen = buf.readUInt16LE(pos + 32);
+          const localHeaderOffset = buf.readUInt32LE(pos + 42);
+          const entryName = buf.toString('utf8', pos + 46, pos + 46 + nameLen);
+          pos += 46 + nameLen + extraLen + commentLen;
+
+          if (!/^word\/(?:document|header\d*|footer\d*|footnotes|endnotes)\.xml$/i.test(entryName)) {
+            continue;
+          }
+          if (localHeaderOffset + 30 > buf.length) continue;
+          if (buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) continue;
+
+          const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+          const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+          const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+          const dataEnd = dataStart + compressedSize;
+          if (dataEnd > buf.length) continue;
+
+          const rawSlice = buf.subarray(dataStart, dataEnd);
+          let xmlBuf: Buffer | null = null;
+          if (compressionMethod === 0) {
+            xmlBuf = rawSlice;
+          } else if (compressionMethod === 8) {
+            xmlBuf = zlib.inflateRawSync(rawSlice);
+          }
+          if (!xmlBuf) continue;
+
+          const text = extractXmlParagraphText(xmlBuf.toString('utf8'));
+          if (text) {
+            xmlParts.push({ name: entryName, text });
+          }
+        }
+
+        // Prioritize document.xml first
+        xmlParts.sort((a, b) => {
+          if (a.name.toLowerCase() === 'word/document.xml') return -1;
+          if (b.name.toLowerCase() === 'word/document.xml') return 1;
+          return a.name.localeCompare(b.name);
+        });
+        return xmlParts.map((p) => p.text).join('\n\n').trim();
+      } catch {
+        return '';
+      }
+    };
+
+    const extractRtfText = (buf: Buffer): string => {
+      const raw = buf.toString('latin1');
+      return raw
+        .replace(/\\par[d]?/g, '\n')
+        .replace(/\\tab/g, ' ')
+        .replace(/\\u(-?\d+)\??/g, (_, code) => {
+          const n = Number(code);
+          const cp = n < 0 ? n + 65536 : n;
+          return Number.isFinite(cp) ? String.fromCharCode(cp) : '';
+        })
+        .replace(/\\'[0-9a-fA-F]{2}/g, '')
+        .replace(/\\[a-zA-Z]+-?\d* ?/g, '')
+        .replace(/[{}]/g, '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    };
+
+    const extractHtmlDocText = (buf: Buffer): string => {
+      const raw = buf.toString('utf8');
+      return decodeXmlEntities(
+        raw
+          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+          .replace(/<\/(?:p|div|tr|li|h[1-6]|br)\s*>/gi, '\n')
+          .replace(/<br\s*\/?>/gi, '\n')
+          .replace(/<[^>]+>/g, ' ')
+      )
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    };
 
     type FileKind = 'docx' | 'pdf' | 'txt' | 'image';
     const contentParts: InteractionPart[] = [];
@@ -1170,43 +1336,107 @@ ${sampleList}`;
       if (fileKind === 'docx') {
         let extractedText = '';
         const docxEmbeddedImages: Array<{ mime_type: string; data: string }> = [];
-        try {
-          const result = await mammoth.extractRawText({ buffer });
-          extractedText = (result.value || '').replace(/\r\n/g, '\n').trim();
 
-          if (extractedText.length < 150) {
-            await mammoth.convertToHtml(
-              { buffer },
-              {
-                convertImage: mammoth.images.imgElement(async (image) => {
-                  if (
-                    docxEmbeddedImages.length < 4 &&
-                    ['image/jpeg', 'image/png', 'image/webp'].includes(image.contentType)
-                  ) {
-                    const imgB64 = await image.read('base64');
-                    if (imgB64 && imgB64.length < 8 * 1024 * 1024) {
-                      docxEmbeddedImages.push({
-                        mime_type: image.contentType,
-                        data: imgB64,
-                      });
-                    }
-                  }
-                  return { src: '' };
-                }),
-              }
-            );
-          }
-        } catch {
+        // Detect renamed legacy .doc (OLE2 binary), RTF, or HTML saved with .docx extension
+        const isOle2LegacyDoc =
+          buffer.length >= 4 &&
+          buffer[0] === 0xd0 &&
+          buffer[1] === 0xcf &&
+          buffer[2] === 0x11 &&
+          buffer[3] === 0xe0;
+        const headAscii = buffer.subarray(0, 64).toString('utf8').trimStart();
+        const isZip =
+          buffer.length >= 4 &&
+          buffer[0] === 0x50 &&
+          buffer[1] === 0x4b &&
+          (buffer[2] === 0x03 || buffer[2] === 0x05 || buffer[2] === 0x07);
+
+        if (isOle2LegacyDoc) {
           throw new ParseInputValidationError(
             400,
-            'Không đọc được file Word (.docx) này. Vui lòng kiểm tra file không bị hỏng hoặc mật khẩu bảo vệ.'
+            'Tệp này thực chất đang ở định dạng Word cũ (.doc) hoặc có mật khẩu bảo vệ dù đuôi là .docx. Phụ huynh hãy mở bằng Word rồi chọn "Save As -> Word Document (.docx)" hoặc xuất ra ".pdf" nhé!'
           );
+        }
+
+        if (headAscii.startsWith('{\\rtf')) {
+          extractedText = extractRtfText(buffer);
+        } else if (/^(?:<!doctype\s+html|<html|<meta|MIME-Version:)/i.test(headAscii)) {
+          extractedText = extractHtmlDocText(buffer);
+        } else if (isZip) {
+          let mammothText = '';
+          let mammothFailed = false;
+          try {
+            const result = await mammoth.extractRawText({ buffer });
+            mammothText = (result.value || '').replace(/\r\n/g, '\n').trim();
+          } catch {
+            mammothFailed = true;
+          }
+
+          // Fallback/supplemental OOXML extraction recovers Word math equations (<m:t>) and text boxes (<w:txbxContent>)
+          const xmlText = extractDocxXmlFallback(buffer);
+          if (mammothFailed) {
+            extractedText = xmlText;
+          } else if (xmlText.length > mammothText.length + 40 || mammothText.length < 20) {
+            extractedText = xmlText;
+          } else {
+            extractedText = mammothText;
+          }
+
+          // Extract embedded raster images safely (without letting image conversion errors fail text extraction)
+          if (extractedText.length < 300) {
+            try {
+              await mammoth.convertToHtml(
+                { buffer },
+                {
+                  convertImage: mammoth.images.imgElement(async (image) => {
+                    if (
+                      docxEmbeddedImages.length < 4 &&
+                      ['image/jpeg', 'image/png', 'image/webp'].includes(image.contentType)
+                    ) {
+                      const imgB64 = await image.read('base64');
+                      if (imgB64 && imgB64.length < 8 * 1024 * 1024) {
+                        docxEmbeddedImages.push({
+                          mime_type: image.contentType,
+                          data: imgB64,
+                        });
+                      }
+                    }
+                    return { src: '' };
+                  }),
+                }
+              );
+            } catch {
+              // Ignore embedded image conversion failures when text is already extracted
+            }
+          }
+
+          if (mammothFailed && extractedText.length < 10 && docxEmbeddedImages.length === 0) {
+            throw new ParseInputValidationError(
+              400,
+              'Không đọc được file Word (.docx) này. Vui lòng kiểm tra file không bị hỏng hoặc mật khẩu bảo vệ.'
+            );
+          }
+        } else {
+          // Plain text saved with .docx extension
+          const utf8Candidate = buffer.toString('utf8').replace(/\r\n/g, '\n').trim();
+          const printableRatio =
+            utf8Candidate.length > 0
+              ? utf8Candidate.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]/g, '').length / utf8Candidate.length
+              : 0;
+          if (utf8Candidate.length >= 15 && printableRatio > 0.9) {
+            extractedText = utf8Candidate;
+          } else {
+            throw new ParseInputValidationError(
+              400,
+              'Không đọc được file Word (.docx) này. Vui lòng kiểm tra file không bị hỏng hoặc mật khẩu bảo vệ.'
+            );
+          }
         }
 
         if (extractedText.length < 10 && docxEmbeddedImages.length === 0) {
           throw new ParseInputValidationError(
             422,
-            'File Word (.docx) này có vẻ trống hoặc chỉ chứa định dạng không đọc được. Hãy xuất ra PDF hoặc chụp ảnh phiếu rồi tải lên nhé!'
+            'File Word (.docx) này có vẻ trống hoặc chỉ chứa định dạng ảnh/công thức không đọc được. Hãy xuất ra PDF hoặc chụp ảnh phiếu rồi tải lên nhé!'
           );
         }
 
@@ -1287,11 +1517,16 @@ Quy tắc BẮT BUỘC:
    - "mcq": Khi câu hỏi có phương án chọn (A, B, C, D). Đưa danh sách phương án sạch vào "options" (bỏ A., B., C., D.), và "answer" trùng khớp hoàn toàn với 1 phần tử trong "options".
    - "fill": Khi điền số, điền từ, đặt tính, giải toán lời văn, sắp xếp từ, viết câu... Nếu đề viết lại câu có sẵn từ đầu dòng như "What _____?", ưu tiên đặt đáp án hoàn chỉnh (vd: "What is his job?") hoặc đưa cả phần điền lẫn câu hoàn chỉnh vào "acceptableAnswers".
 4. Nếu có đoạn văn đọc hiểu chung, đưa đoạn văn vào trường "passage" của các câu liên quan.
-5. Tự giải cẩn thận từng câu (giữ văn phong thật súc tích để phản hồi nhanh):
+5. Tự giải cẩn thận từng câu và KIỂM CHỨNG ĐỘ CHÍNH XÁC 100%:
+   - ĐẶC BIỆT VỚI MÔN TOÁN: Trước khi ghi "answer", BẮT BUỘC tự nhẩm giải từng bước rồi THỬ NGƯỢC KẾT QUẢ VÀO TẤT CẢ ĐIỀU KIỆN CỦA ĐỀ BÀI (kiểm tra tổng, hiệu, tích, thương, tính chẵn/lẻ của từng số, số lượng số nằm giữa, đơn vị). Nếu thử lại thấy sai bất kỳ điều kiện nào (ví dụ đề yêu cầu "hai số lẻ" mà tính ra số chẵn) thì PHẢI tính lại cho đến khi đúng hoàn toàn!
+   - Lưu ý công thức bài toán khoảng cách chẵn/lẻ lớp 4 (TUYỆT ĐỐI KHÔNG NHẦM):
+     * Giữa 2 số LẺ có k số CHẴN (hoặc giữa 2 số CHẴN có k số LẺ) => Hiệu = k × 2.
+     * Giữa 2 số LẺ có k số LẺ (hoặc giữa 2 số CHẴN có k số CHẴN) => Hiệu = (k + 1) × 2.
+     * Giữa 1 số CHẴN và 1 số LẺ có k số CHẴN (hoặc k số LẺ) => Hiệu = k × 2 + 1.
    - answer: Đáp án đúng 100% (nếu tài liệu có bảng đáp án ở cuối thì đối chiếu dùng đáp án đó, không biến bảng đáp án thành câu hỏi).
-   - acceptableAnswers: Các cách viết đúng tương đương (câu đầy đủ vs phần điền, viết tắt tiếng Anh, hoặc có/không kèm đơn vị).
-   - hint: 1 câu ngắn gọn hướng dẫn cách làm bằng tiếng Việt (tuyệt đối không lộ kết quả).
-   - explanation: 1-2 câu giải thích ngắn gọn bằng tiếng Việt (xưng Thầy/Cô AI gọi con).
+   - acceptableAnswers: Các cách viết đúng tương đương (nếu tìm 2 số như "315 và 351" thì liệt kê cả "351 và 315", "315, 351", "351, 315"; câu đầy đủ vs phần điền; viết tắt tiếng Anh; có/không kèm đơn vị).
+   - hint: 1 câu ngắn gọn hướng dẫn đúng công thức/cách làm bằng tiếng Việt (tuyệt đối không lộ kết quả).
+   - explanation: 1-2 câu giải thích đúng phép tính và khớp 100% với answer bằng tiếng Việt (xưng Thầy/Cô AI gọi con).
    - topic: Tên dạng bài ngắn gọn.
    - level: Chỉ dùng "basic" hoặc "advanced".
    - speakText: CHỈ điền nếu là môn Tiếng Anh (câu/từ tiếng Anh cần đọc).${tutoringExtraRule}`;
@@ -1313,7 +1548,7 @@ Quy tắc BẮT BUỘC:
     const callModelWithTimeout = async (
       apiKey: string,
       model: string,
-      thinkingLevel: 'minimal' | 'low',
+      thinkingLevel: 'minimal' | 'low' | 'medium',
       timeoutMs: number
     ) => {
       const scopedAi = getAiClient(timeoutMs, apiKey);
@@ -1344,29 +1579,29 @@ Quy tắc BẮT BUỘC:
     };
 
     const apiKeys = getConfiguredApiKeys();
-    const modelPlans: Array<{ model: string; thinking: 'minimal' | 'low'; timeoutMs: number; label: string }> = [
-      {
-        model: FAST_FALLBACK_MODEL,
-        thinking: 'minimal',
-        timeoutMs: 75000,
-        label: `Đang đọc ${prepared.pageCount} trang tài liệu và trích xuất câu hỏi...`,
-      },
+    const modelPlans: Array<{ model: string; thinking: 'minimal' | 'low' | 'medium'; timeoutMs: number; label: string }> = [
       {
         model: HELIUM_FALLBACK_MODEL,
-        thinking: 'low',
-        timeoutMs: 75000,
-        label: 'Đang chuyển mô hình AI dự phòng để đọc tài liệu...',
+        thinking: 'medium',
+        timeoutMs: 90000,
+        label: `Đang đọc ${prepared.pageCount} trang tài liệu và kiểm chứng đáp án chính xác...`,
       },
       ...(Date.now() >= hydrogenRateLimitedUntil
         ? [
             {
               model: MODEL_NAME,
-              thinking: 'low' as const,
-              timeoutMs: 75000,
-              label: 'Đang thử đọc lại bằng mô hình phân tích sâu...',
+              thinking: 'medium' as const,
+              timeoutMs: 90000,
+              label: 'Đang chuyển sang mô hình phân tích sâu để kiểm chứng bài giải...',
             },
           ]
         : []),
+      {
+        model: FAST_FALLBACK_MODEL,
+        thinking: 'low',
+        timeoutMs: 75000,
+        label: 'Đang chuyển mô hình AI dự phòng để đọc tài liệu...',
+      },
     ];
 
     let interaction: Awaited<ReturnType<typeof callModelWithTimeout>> | null = null;
@@ -1544,6 +1779,17 @@ Quy tắc BẮT BUỘC:
       .filter((item): item is NonNullable<typeof item> => item !== null);
 
     if (questions.length === 0) {
+      if (prepared.rawExtractedTexts.length > 0) {
+        const localFallback = parseExtractedTextFallback({
+          rawText: prepared.rawExtractedTexts.join('\n\n'),
+          subjectHint: prepared.subjectHint,
+          safeFileName: prepared.safeFileName,
+          customTitle: prepared.customTitle,
+        });
+        if (localFallback) {
+          return localFallback;
+        }
+      }
       throw new ParseInputValidationError(
         422,
         'AI chưa tìm thấy câu hỏi rõ ràng trong file này. Vui lòng kiểm tra lại nội dung file (hoặc chụp ảnh rõ nét hơn) rồi thử lại nhé!'
@@ -1987,6 +2233,21 @@ Quy tắc BẮT BUỘC:
     }
   });
 
+  // Ensure unmatched /api/* routes always return JSON instead of HTML
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'Không tìm thấy API máy chủ yêu cầu.' });
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api/')) {
+      console.error('[API Unhandled Error]:', err);
+      return res.status(500).json({
+        error: 'Máy chủ gặp lỗi tạm thời khi xử lý tệp. Phụ huynh vui lòng thử lại sau giây lát!',
+      });
+    }
+    return next(err);
+  });
+
   // Vite integration in development or static serving in production
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -2046,8 +2307,18 @@ export class ErrorOverlay extends HTMLElement {}
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (base === 'index.html' || base === 'sw.js' || base === 'registerSW.js') {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

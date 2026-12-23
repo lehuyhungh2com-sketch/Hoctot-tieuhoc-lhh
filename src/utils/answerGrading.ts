@@ -175,6 +175,38 @@ function isValidStarterPrefixFromQuestion(extraPrefix: string, question: Questio
   return starterRegex.test(sourceText);
 }
 
+function parseUnorderedMathNumberList(raw: string): number[] | null {
+  const cleaned = cleanUnicode(raw)
+    .replace(/^(?:đáp\s*số|đáp\s*án|kết\s*quả|trả\s*lời|hai\s*số(?:\s*đó)?\s*là)\s*[:=]?\s*/i, '')
+    .trim();
+  // Never treat fractions, ratios, or arithmetic expressions as unordered sets
+  if (/[\/:+*×÷=]/.test(cleaned)) return null;
+  // Must contain an unordered list separator ("và", "and", "&", ";", or comma with space/multiple numbers)
+  const parts = cleaned
+    .split(/\s*(?:\bvà\b|\band\b|&|;|,(?=\s*-?\d))\s*/i)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length < 2) return null;
+
+  const nums: number[] = [];
+  for (const part of parts) {
+    const compact = part.replace(/\s+/g, '').replace(/,/g, '.');
+    const normalized = /^\d{1,3}(\.\d{3})+$/.test(compact) ? compact.replace(/\./g, '') : compact;
+    if (!/^-?\d+(?:\.\d+)?$/.test(normalized)) return null;
+    const n = Number(normalized);
+    if (!Number.isFinite(n)) return null;
+    nums.push(n);
+  }
+  return nums.sort((a, b) => a - b);
+}
+
+function areUnorderedMathListsEquivalent(rawA: string, rawB: string): boolean {
+  const listA = parseUnorderedMathNumberList(rawA);
+  const listB = parseUnorderedMathNumberList(rawB);
+  if (!listA || !listB || listA.length !== listB.length) return false;
+  return listA.every((val, i) => val === listB[i]);
+}
+
 export function isStudentAnswerCorrect(question: Question, studentAnswer: string): boolean {
   const trimmedStudent = studentAnswer.trim();
   if (!trimmedStudent) return false;
@@ -201,6 +233,9 @@ export function isStudentAnswerCorrect(question: Question, studentAnswer: string
 
     if (subject === 'math') {
       if (areMathValuesEquivalent(normStudentRaw, normCandRaw)) return true;
+
+      // Accept unordered numeric pairs/lists like "351 và 315" vs "315 và 351" or "315, 351"
+      if (areUnorderedMathListsEquivalent(trimmedStudent, candidate)) return true;
 
       // Also handle student omitting unit when candidate has "35 quyển vở" or vice versa
       const studentNumMatch = normStudentRaw.match(/^(-?\d+(?:\.\d+)?)(.*)$/);

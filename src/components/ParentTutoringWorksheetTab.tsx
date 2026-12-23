@@ -134,10 +134,15 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
   const [isSyncingCloud, setIsSyncingCloud] = useState<boolean>(false);
   const [quota, setQuota] = useState(() => getParentScanUsageToday());
 
-  // Inline rename / delete confirmation (parent-only)
+  // Inline rename / delete / parent question-fix state (parent-only)
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState<string>('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [editingQuestionId, setEditingQuestionId] = useState<string | null>(null);
+  const [editQAnswer, setEditQAnswer] = useState<string>('');
+  const [editQHint, setEditQHint] = useState<string>('');
+  const [editQExplanation, setEditQExplanation] = useState<string>('');
+  const [savingQuestionEdit, setSavingQuestionEdit] = useState<boolean>(false);
 
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -180,6 +185,7 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
     setShowVerifyGate(false);
     setEditingId(null);
     setConfirmDeleteId(null);
+    setEditingQuestionId(null);
     setSuccessBanner(null);
   };
 
@@ -334,6 +340,41 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
     }
     setEditingId(null);
     setEditingTitle('');
+  };
+
+  const handleStartEditQuestion = (q: Question) => {
+    setEditingQuestionId(q.id);
+    setEditQAnswer(q.answer || '');
+    setEditQHint(q.hint || '');
+    setEditQExplanation(q.explanation || '');
+  };
+
+  const handleSaveQuestionEdit = async (qId: string) => {
+    if (!activeWorksheet || savingQuestionEdit) return;
+    const trimmedAns = editQAnswer.trim();
+    if (!trimmedAns) return;
+    setSavingQuestionEdit(true);
+    try {
+      const updatedWorksheet: ScannedWorksheet = {
+        ...activeWorksheet,
+        questions: activeWorksheet.questions.map((item) =>
+          item.id === qId
+            ? {
+                ...item,
+                answer: trimmedAns,
+                acceptableAnswers: [trimmedAns],
+                hint: editQHint.trim() || item.hint,
+                explanation: editQExplanation.trim() || item.explanation,
+              }
+            : item
+        ),
+      };
+      await Promise.resolve(onSaveWorksheet(updatedWorksheet));
+      setEditingQuestionId(null);
+      setSuccessBanner('Đã cập nhật đáp án và đồng bộ phiếu bài tập thành công!');
+    } finally {
+      setSavingQuestionEdit(false);
+    }
   };
 
   const handleManualCloudSync = async () => {
@@ -1220,65 +1261,167 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
                 </div>
 
                 {/* Question Rendering */}
-                {studyMode === 'single' ? (
-                  <div className="space-y-3">
-                    {activeWorksheet.questions[safeQuestionIdx] && (
-                      <QuestionCard
-                        key={activeWorksheet.questions[safeQuestionIdx].id}
-                        question={activeWorksheet.questions[safeQuestionIdx]}
-                        index={safeQuestionIdx}
-                        isCompleted={completedIds.includes(
-                          activeWorksheet.questions[safeQuestionIdx].id
-                        )}
-                        onRecordAttempt={onRecordAttempt}
-                      />
-                    )}
-
-                    {activeWorksheet.questions.length > 1 && (
-                      <div className="flex items-center justify-between gap-3 bg-white border border-slate-200 rounded-2xl p-3">
-                        <button
-                          type="button"
-                          disabled={safeQuestionIdx <= 0}
-                          onClick={() => setActiveQuestionIdx((i) => Math.max(0, i - 1))}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                        >
-                          <ChevronLeft className="w-4 h-4" />
-                          <span>Câu trước</span>
-                        </button>
-
-                        <span className="text-xs sm:text-sm font-bold text-slate-700">
-                          Câu {safeQuestionIdx + 1} / {activeWorksheet.questions.length}
-                        </span>
-
-                        <button
-                          type="button"
-                          disabled={safeQuestionIdx >= activeWorksheet.questions.length - 1}
-                          onClick={() =>
-                            setActiveQuestionIdx((i) =>
-                              Math.min(activeWorksheet.questions.length - 1, i + 1)
-                            )
-                          }
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                        >
-                          <span>Câu tiếp theo</span>
-                          <ChevronRight className="w-4 h-4" />
-                        </button>
+                {(() => {
+                  const renderParentEditBar = (q: Question) => {
+                    if (!isParentVerified) return null;
+                    const isEditingThis = editingQuestionId === q.id;
+                    if (!isEditingThis) {
+                      return (
+                        <div className="flex justify-end mb-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleStartEditQuestion(q)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5 text-amber-700" />
+                            <span>Phụ huynh sửa đáp án / gợi ý</span>
+                          </button>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="mb-2.5 bg-amber-50/90 border border-amber-300 rounded-2xl p-3.5 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-amber-950">
+                            Chỉnh sửa đáp án chuẩn &amp; hướng dẫn (Chỉ Phụ huynh thấy)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setEditingQuestionId(null)}
+                            className="p-1 text-amber-800 hover:bg-amber-100 rounded-lg cursor-pointer"
+                            aria-label="Đóng khung sửa đáp án"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                        <div className="space-y-2">
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1">
+                              Đáp án chuẩn
+                            </label>
+                            <input
+                              type="text"
+                              value={editQAnswer}
+                              onChange={(e) => setEditQAnswer(e.target.value)}
+                              className="w-full px-3 py-2 text-sm font-semibold bg-white border border-amber-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                              placeholder="VD: 315 và 351"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1">
+                              Gợi ý từng bước (không lộ đáp án)
+                            </label>
+                            <input
+                              type="text"
+                              value={editQHint}
+                              onChange={(e) => setEditQHint(e.target.value)}
+                              className="w-full px-3 py-2 text-xs bg-white border border-amber-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1">
+                              Lời giải chi tiết
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={editQExplanation}
+                              onChange={(e) => setEditQExplanation(e.target.value)}
+                              className="w-full px-3 py-2 text-xs bg-white border border-amber-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditingQuestionId(null)}
+                            className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer"
+                          >
+                            Hủy
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!editQAnswer.trim() || savingQuestionEdit}
+                            onClick={() => handleSaveQuestionEdit(q.id)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            {savingQuestionEdit ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Check className="w-3.5 h-3.5" />
+                            )}
+                            <span>Lưu đáp án mới</span>
+                          </button>
+                        </div>
                       </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="space-y-4">
-                    {activeWorksheet.questions.map((q, idx) => (
-                      <QuestionCard
-                        key={q.id}
-                        question={q}
-                        index={idx}
-                        isCompleted={completedIds.includes(q.id)}
-                        onRecordAttempt={onRecordAttempt}
-                      />
-                    ))}
-                  </div>
-                )}
+                    );
+                  };
+
+                  return studyMode === 'single' ? (
+                    <div className="space-y-3">
+                      {activeWorksheet.questions[safeQuestionIdx] && (
+                        <div>
+                          {renderParentEditBar(activeWorksheet.questions[safeQuestionIdx])}
+                          <QuestionCard
+                            key={`${activeWorksheet.questions[safeQuestionIdx].id}-${activeWorksheet.questions[safeQuestionIdx].answer}`}
+                            question={activeWorksheet.questions[safeQuestionIdx]}
+                            index={safeQuestionIdx}
+                            isCompleted={completedIds.includes(
+                              activeWorksheet.questions[safeQuestionIdx].id
+                            )}
+                            onRecordAttempt={onRecordAttempt}
+                          />
+                        </div>
+                      )}
+
+                      {activeWorksheet.questions.length > 1 && (
+                        <div className="flex items-center justify-between gap-3 bg-white border border-slate-200 rounded-2xl p-3">
+                          <button
+                            type="button"
+                            disabled={safeQuestionIdx <= 0}
+                            onClick={() => setActiveQuestionIdx((i) => Math.max(0, i - 1))}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                          >
+                            <ChevronLeft className="w-4 h-4" />
+                            <span>Câu trước</span>
+                          </button>
+
+                          <span className="text-xs sm:text-sm font-bold text-slate-700">
+                            Câu {safeQuestionIdx + 1} / {activeWorksheet.questions.length}
+                          </span>
+
+                          <button
+                            type="button"
+                            disabled={safeQuestionIdx >= activeWorksheet.questions.length - 1}
+                            onClick={() =>
+                              setActiveQuestionIdx((i) =>
+                                Math.min(activeWorksheet.questions.length - 1, i + 1)
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                          >
+                            <span>Câu tiếp theo</span>
+                            <ChevronRight className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      {activeWorksheet.questions.map((q, idx) => (
+                        <div key={q.id}>
+                          {renderParentEditBar(q)}
+                          <QuestionCard
+                            key={`${q.id}-${q.answer}`}
+                            question={q}
+                            index={idx}
+                            isCompleted={completedIds.includes(q.id)}
+                            onRecordAttempt={onRecordAttempt}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
               </>
             )}
           </div>
