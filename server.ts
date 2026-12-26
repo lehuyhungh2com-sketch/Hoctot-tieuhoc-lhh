@@ -1843,6 +1843,7 @@ Quy tắc BẮT BUỘC:
 
   // 6a. Start Async Parse Job (returns immediately in <100ms, never hits proxy HTTP timeout)
   app.post('/api/ai/parse-file/start', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       pruneExpiredParseJobs();
       const prepared = await prepareParseInput((req.body ?? {}) as Record<string, unknown>);
@@ -1898,6 +1899,7 @@ Quy tắc BẮT BUỘC:
       });
     } catch (err) {
       if (err instanceof ParseInputValidationError) {
+        console.warn(`[parse-file/start] Validation ${err.statusCode}: ${err.message}`);
         return res.status(err.statusCode).json({ error: err.message });
       }
       return handleAiError(
@@ -1910,6 +1912,7 @@ Quy tắc BẮT BUỘC:
 
   // 6b. Poll Async Parse Job Status
   app.get('/api/ai/parse-file/status/:jobId', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const jobId = String(req.params.jobId || '');
     const job = parseJobs.get(jobId);
     if (!job) {

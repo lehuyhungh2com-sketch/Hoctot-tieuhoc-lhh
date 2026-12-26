@@ -524,7 +524,10 @@ export async function parseMultipleFilesOnServer(params: {
       const res = await fetch('/api/ai/parse-file/start', {
         method: 'POST',
         credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
         body: payloadJson,
       });
       const raw = await res.text().catch(() => '');
@@ -553,7 +556,10 @@ export async function parseMultipleFilesOnServer(params: {
       const res = await fetch('/api/ai/parse-file', {
         method: 'POST',
         credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
         body: payloadJson,
       });
       const raw = await res.text().catch(() => '');
@@ -727,14 +733,22 @@ export async function parseMultipleFilesOnServer(params: {
         );
       }
 
+      if (startResult.isHtml) {
+        throw new Error(
+          `Máy chủ đang trả về trang HTML thay vì API phân tích tài liệu (HTTP ${startResult.status}). Hãy tải lại trang (Ctrl+F5) hoặc cập nhật/Publish lại ứng dụng rồi thử lại nhé!`
+        );
+      }
+
       throw new Error(
-        `Không thể kết nối máy chủ phân tích tài liệu (HTTP ${startResult.status || 'mạng'}). Phụ huynh hãy tải lại trang (F5) rồi thử lại nhé!`
+        `Không thể kết nối máy chủ phân tích tài liệu (HTTP ${startResult.status || 'mạng'}). Phụ huynh hãy tải lại trang (Ctrl+F5) rồi thử lại nhé!`
       );
     }
   }
 
   if (!jobId) {
-    throw new Error('Không thể khởi tạo phân tích file tài liệu. Vui lòng thử lại.');
+    throw new Error(
+      `Không nhận được mã phiên phân tích tài liệu (HTTP ${startResult.ok ? 202 : startResult.status || 'mạng'}). Phụ huynh hãy tải lại trang (Ctrl+F5) rồi thử lại nhé!`
+    );
   }
 
   const maxWaitMs = 180_000;
@@ -750,6 +764,7 @@ export async function parseMultipleFilesOnServer(params: {
         method: 'GET',
         credentials: 'same-origin',
         cache: 'no-store',
+        headers: { Accept: 'application/json' },
       });
 
       const statusRaw = await statusRes.text().catch(() => '');
