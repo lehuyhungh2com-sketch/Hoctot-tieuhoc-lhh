@@ -316,11 +316,13 @@ export const ParentTutoringWorksheetTab: React.FC<ParentTutoringWorksheetTabProp
           : `Đã chuẩn hóa & đồng bộ xong "${parsed.title}" (${parsed.questions.length} câu hỏi)! Con có thể làm bài ngay hoặc đăng nhập cùng tài khoản trên máy khác để thấy phiếu này.`
       );
     } catch (err) {
-      setUploadError(
-        err instanceof Error
+      const msg =
+        err instanceof Error && err.message && err.message !== '[object Object]'
           ? err.message
-          : 'Chưa thể chuẩn hóa phiếu bài tập. Phụ huynh hãy chụp ảnh rõ nét hơn hoặc thử lại sau ít giây.'
-      );
+          : typeof err === 'string' && err.trim() && err.trim() !== '[object Object]'
+            ? err.trim()
+            : 'Chưa thể chuẩn hóa phiếu bài tập. Phụ huynh hãy tải lại trang (Ctrl+F5) hoặc thử lại sau ít giây.';
+      setUploadError(msg);
     } finally {
       setIsParsing(false);
       setParsingStage('');

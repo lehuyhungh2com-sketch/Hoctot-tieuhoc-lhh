@@ -490,6 +490,71 @@ function buildLocalWorksheetFallback(params: {
   };
 }
 
+function extractApiErrorMessage(data: unknown): string | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  const obj = data as Record<string, unknown>;
+  const rawErr = obj.error ?? obj.message ?? obj.detail;
+  if (rawErr === undefined || rawErr === null) return undefined;
+
+  if (typeof rawErr === 'string') {
+    const trimmed = rawErr.trim();
+    return trimmed && trimmed !== '[object Object]' ? trimmed : undefined;
+  }
+
+  if (typeof rawErr === 'object') {
+    const errObj = rawErr as Record<string, unknown>;
+    const nestedMsg =
+      typeof errObj.message === 'string'
+        ? errObj.message.trim()
+        : errObj.error && typeof (errObj.error as Record<string, unknown>).message === 'string'
+          ? String((errObj.error as Record<string, unknown>).message).trim()
+          : typeof errObj.detail === 'string'
+            ? errObj.detail.trim()
+            : typeof errObj.status === 'string'
+              ? errObj.status.trim()
+              : '';
+    const nestedCode = errObj.code !== undefined ? String(errObj.code) : '';
+    if (nestedMsg) {
+      return nestedCode ? `${nestedMsg} (mã ${nestedCode})` : nestedMsg;
+    }
+    try {
+      const serialized = JSON.stringify(errObj);
+      if (serialized && serialized !== '{}') {
+        return serialized.slice(0, 220);
+      }
+    } catch {
+      return undefined;
+    }
+  }
+
+  return String(rawErr);
+}
+
+function formatApiErrorText(status: number, rawError: string | undefined, isHtml: boolean): string {
+  const cleanDetail = rawError?.trim();
+  if (status === 413 || (cleanDetail && /too large|payload|entity\.too\.large|exceeds/i.test(cleanDetail))) {
+    return 'Dung lượng tệp gửi lên vượt quá giới hạn máy chủ. Phụ huynh hãy tách bớt trang hoặc nén nhẹ tệp hơn nhé!';
+  }
+  if (status === 401 || status === 403) {
+    return cleanDetail
+      ? `Phiên truy cập hoặc quyền máy chủ bị từ chối (HTTP ${status}: ${cleanDetail}). Phụ huynh hãy tải lại trang (Ctrl+F5) rồi thử lại nhé!`
+      : `Phiên truy cập ứng dụng trên thiết bị đã hết hạn (HTTP ${status}). Phụ huynh hãy đóng rồi mở lại ứng dụng trên trình duyệt Chrome (hoặc nhấn Ctrl+F5) rồi thử lại nhé!`;
+  }
+  if (cleanDetail) {
+    return status >= 400 ? `${cleanDetail}` : cleanDetail;
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return 'Máy chủ AI đang bận tạm thời. Phụ huynh vui lòng chờ 10 giây rồi bấm chuẩn hóa lại nhé!';
+  }
+  if (isHtml) {
+    return `Máy chủ đang trả về trang HTML thay vì API phân tích tài liệu (HTTP ${status}). Hãy tải lại trang (Ctrl+F5) hoặc cập nhật/Publish lại ứng dụng rồi thử lại nhé!`;
+  }
+  return `Không thể kết nối máy chủ phân tích tài liệu (HTTP ${status || 'mạng'}). Phụ huynh hãy tải lại trang (Ctrl+F5) rồi thử lại nhé!`;
+}
+
+const CHUNK_CHAR_SIZE = 300_000; // ~225 KB binary per chunk — safely under any 1 MB gateway limit
+const CHUNK_UPLOAD_THRESHOLD = 350_000;
+
 export async function parseMultipleFilesOnServer(params: {
   files: PreparedTeacherFile[];
   subjectHint: 'auto' | Subject;
@@ -500,9 +565,11 @@ export async function parseMultipleFilesOnServer(params: {
   const firstThumb = params.files.find((f) => f.thumbUrl)?.thumbUrl;
   const combinedFileNames = params.files.map((f) => f.fileName).join(', ');
 
-  // Build request payload; optionally convert .docx to extracted text if binary start fails
   const buildPayload = (
-    fileList: Array<{ fileBase64: string; fileName: string; mimeType: string }>
+    fileList: Array<
+      | { fileBase64: string; fileName: string; mimeType: string }
+      | { uploadId: string; fileName: string; mimeType: string }
+    >
   ) =>
     JSON.stringify({
       files: fileList,
@@ -531,15 +598,17 @@ export async function parseMultipleFilesOnServer(params: {
         body: payloadJson,
       });
       const raw = await res.text().catch(() => '');
-      const data = safeParseJson<{ jobId?: string; error?: string }>(raw);
+      const data = safeParseJson<Record<string, unknown>>(raw);
       const isHtml = /^\s*</.test(raw);
-      if (res.ok && data?.jobId && !data.error) {
-        return { ok: true, jobId: data.jobId };
+      const errMsg = extractApiErrorMessage(data);
+      const jobId = data && typeof data.jobId === 'string' ? data.jobId : undefined;
+      if (res.ok && jobId && !errMsg) {
+        return { ok: true, jobId };
       }
       return {
         ok: false,
         status: res.status,
-        jsonError: data?.error,
+        jsonError: errMsg,
         isHtml,
       };
     } catch {
@@ -550,7 +619,7 @@ export async function parseMultipleFilesOnServer(params: {
   const tryDirectSyncEndpoint = async (
     payloadJson: string
   ): Promise<
-    { ok: true; worksheet: ScannedWorksheet } | { ok: false; status: number; jsonError?: string }
+    { ok: true; worksheet: ScannedWorksheet } | { ok: false; status: number; jsonError?: string; isHtml: boolean }
   > => {
     try {
       const res = await fetch('/api/ai/parse-file', {
@@ -563,14 +632,84 @@ export async function parseMultipleFilesOnServer(params: {
         body: payloadJson,
       });
       const raw = await res.text().catch(() => '');
-      const data = safeParseJson<{ worksheet?: ScannedWorksheet; error?: string }>(raw);
-      if (res.ok && data?.worksheet && !data.error) {
-        return { ok: true, worksheet: data.worksheet };
+      const data = safeParseJson<Record<string, unknown>>(raw);
+      const isHtml = /^\s*</.test(raw);
+      const errMsg = extractApiErrorMessage(data);
+      const worksheet = data?.worksheet as ScannedWorksheet | undefined;
+      if (res.ok && worksheet && !errMsg) {
+        return { ok: true, worksheet };
       }
-      return { ok: false, status: res.status, jsonError: data?.error };
+      return { ok: false, status: res.status, jsonError: errMsg, isHtml };
     } catch {
-      return { ok: false, status: 0 };
+      return { ok: false, status: 0, isHtml: false };
     }
+  };
+
+  const uploadSingleFileChunked = async (
+    file: { fileBase64: string; fileName: string; mimeType: string },
+    fileIdx: number,
+    totalFiles: number
+  ): Promise<
+    | { ok: true; uploadId: string }
+    | { ok: false; status: number; jsonError?: string; isHtml: boolean }
+  > => {
+    const uploadId = `up-${Date.now()}-${fileIdx}-${Math.random().toString(36).slice(2, 10)}`;
+    const content = file.fileBase64;
+    const totalChunks = Math.max(1, Math.ceil(content.length / CHUNK_CHAR_SIZE));
+
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      const start = chunkIndex * CHUNK_CHAR_SIZE;
+      const chunkData = content.slice(start, start + CHUNK_CHAR_SIZE);
+      params.onStage?.(
+        totalFiles > 1
+          ? `Đang tải tệp ${fileIdx + 1}/${totalFiles} (phần ${chunkIndex + 1}/${totalChunks})...`
+          : `Đang tải tài liệu lên máy chủ (phần ${chunkIndex + 1}/${totalChunks})...`
+      );
+
+      const chunkBody = JSON.stringify({
+        uploadId,
+        fileName: file.fileName,
+        mimeType: file.mimeType,
+        chunkIndex,
+        totalChunks,
+        chunkData,
+      });
+
+      let lastErr: { status: number; jsonError?: string; isHtml: boolean } | null = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const res = await fetch('/api/ai/parse-file/upload-chunk', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: chunkBody,
+          });
+          const raw = await res.text().catch(() => '');
+          const data = safeParseJson<Record<string, unknown>>(raw);
+          const isHtml = /^\s*</.test(raw);
+          const errMsg = extractApiErrorMessage(data);
+          if (res.ok && data?.ok && !errMsg) {
+            lastErr = null;
+            break;
+          }
+          lastErr = { status: res.status, jsonError: errMsg, isHtml };
+          // Only retry on transient network/5xx errors
+          if (res.status > 0 && res.status < 500) break;
+        } catch {
+          lastErr = { status: 0, isHtml: false };
+        }
+        await new Promise((r) => setTimeout(r, 600));
+      }
+
+      if (lastErr) {
+        return { ok: false, ...lastErr };
+      }
+    }
+
+    return { ok: true, uploadId };
   };
 
   const prepareDocxAsTextPayload = async (): Promise<{
@@ -621,12 +760,51 @@ export async function parseMultipleFilesOnServer(params: {
   params.onStage?.(`Đang tải ${params.files.length} trang tài liệu lên máy chủ...`);
 
   const primaryPayload = buildPayload(initialFilesPayload);
-  let startResult = await tryStartAsyncJob(primaryPayload);
+  let activeStartPayload = primaryPayload;
+  let startResult: { ok: true; jobId: string } | { ok: false; status: number; jsonError?: string; isHtml: boolean } = {
+    ok: false,
+    status: 0,
+    isHtml: false,
+  };
 
-  // Retry once automatically on transient empty / 5xx proxy responses
+  // Use chunked upload automatically for large files (>350 KB base64) to bypass strict proxy request-body limits
+  if (primaryPayload.length > CHUNK_UPLOAD_THRESHOLD) {
+    const chunkedRefs: Array<{ uploadId: string; fileName: string; mimeType: string }> = [];
+    let chunkFailure: { status: number; jsonError?: string; isHtml: boolean } | null = null;
+
+    for (let i = 0; i < initialFilesPayload.length; i += 1) {
+      const f = initialFilesPayload[i];
+      const upRes = await uploadSingleFileChunked(f, i, initialFilesPayload.length);
+      if (!upRes.ok) {
+        chunkFailure = { status: upRes.status, jsonError: upRes.jsonError, isHtml: upRes.isHtml };
+        break;
+      }
+      chunkedRefs.push({
+        uploadId: upRes.uploadId,
+        fileName: f.fileName,
+        mimeType: f.mimeType,
+      });
+    }
+
+    if (!chunkFailure && chunkedRefs.length === initialFilesPayload.length) {
+      activeStartPayload = buildPayload(chunkedRefs);
+      startResult = await tryStartAsyncJob(activeStartPayload);
+    } else if (chunkFailure && chunkFailure.status !== 404 && chunkFailure.status !== 405 && !chunkFailure.isHtml) {
+      // Wait: if chunk endpoint returned 413/401/403/5xx, also check if we can extract docx text locally before throwing
+      startResult = { ok: false, ...chunkFailure };
+    } else {
+      // Chunk endpoint missing (e.g. older server) -> fall back to single JSON POST
+      startResult = await tryStartAsyncJob(primaryPayload);
+    }
+  } else {
+    startResult = await tryStartAsyncJob(primaryPayload);
+  }
+
+  // Retry once automatically on transient empty / 5xx proxy responses (only for single-shot payloads; chunked IDs are single-use)
   if (
     !startResult.ok &&
     !startResult.jsonError &&
+    activeStartPayload === primaryPayload &&
     (startResult.status === 0 || startResult.status >= 500)
   ) {
     await new Promise((r) => setTimeout(r, 800));
@@ -636,58 +814,49 @@ export async function parseMultipleFilesOnServer(params: {
   let jobId: string | null = startResult.ok ? startResult.jobId : null;
 
   if (!startResult.ok) {
-    // If server returned an explicit validation/domain JSON error, surface it immediately
-    if (startResult.jsonError) {
-      throw new Error(startResult.jsonError);
-    }
-
-    // 401 / 403 HTML usually means the AI Studio preview / PWA session cookie expired
-    if (startResult.status === 401 || startResult.status === 403) {
-      if (params.files.every((f) => f.kind === 'docx' || f.kind === 'txt')) {
-        const localBackup = await prepareDocxAsTextPayload();
-        if (localBackup?.combinedRawText) {
-          const localWs = buildLocalWorksheetFallback({
-            rawText: localBackup.combinedRawText,
-            subjectHint: params.subjectHint,
-            combinedFileNames,
-            customTitle: params.customTitle,
-            firstThumb,
-          });
-          if (localWs) {
-            return {
-              ...localWs,
-              summary: `Trích xuất trực tiếp từ "${combinedFileNames}" (${localWs.questions.length} câu hỏi). Để AI tự giải & gợi ý sâu hơn, hãy mở lại ứng dụng trên trình duyệt Chrome rồi thử lại.`,
-            };
-          }
-        }
-      }
-      throw new Error(
-        `Phiên truy cập ứng dụng trên thiết bị đã hết hạn (HTTP ${startResult.status}). Phụ huynh hãy đóng rồi mở lại ứng dụng trên trình duyệt Chrome (hoặc tải lại trang) rồi bấm chuẩn hóa lại nhé!`
-      );
-    }
-
-    if (startResult.status === 413) {
-      throw new Error(
-        'Dung lượng ảnh/tệp gửi lên quá lớn. Phụ huynh hãy tách bớt trang hoặc chọn ảnh nhẹ hơn nhé!'
-      );
-    }
-
-    // Try lightweight client-side .docx text extraction -> send as clean UTF-8 text to server
-    const hasDocx = params.files.some((f) => f.kind === 'docx');
+    // Allow local fallback for .docx/.txt when session expired or server unreachable
+    const canTryLocalWord = params.files.every((f) => f.kind === 'docx' || f.kind === 'txt');
     let browserTextBackup: {
       payloadFiles: Array<{ fileBase64: string; fileName: string; mimeType: string }>;
       combinedRawText: string;
     } | null = null;
 
-    if (hasDocx) {
-      params.onStage?.('Đang trích xuất nội dung file Word và thử gửi lại máy chủ...');
+    if (canTryLocalWord && (startResult.status === 401 || startResult.status === 403 || startResult.status === 413)) {
       browserTextBackup = await prepareDocxAsTextPayload();
+      if (browserTextBackup?.combinedRawText) {
+        const localWs = buildLocalWorksheetFallback({
+          rawText: browserTextBackup.combinedRawText,
+          subjectHint: params.subjectHint,
+          combinedFileNames,
+          customTitle: params.customTitle,
+          firstThumb,
+        });
+        if (localWs) {
+          return {
+            ...localWs,
+            summary: `Trích xuất trực tiếp từ "${combinedFileNames}" (${localWs.questions.length} câu hỏi). Để AI tự giải & gợi ý sâu hơn, hãy mở lại ứng dụng trên trình duyệt Chrome rồi thử lại.`,
+          };
+        }
+      }
+    }
+
+    // Surface clear error immediately if server/proxy returned a structured message or auth/size error
+    if (startResult.jsonError || startResult.status === 401 || startResult.status === 403 || startResult.status === 413) {
+      throw new Error(formatApiErrorText(startResult.status, startResult.jsonError, startResult.isHtml));
+    }
+
+    // Try lightweight client-side .docx text extraction -> send as clean UTF-8 text to server
+    if (params.files.some((f) => f.kind === 'docx')) {
+      params.onStage?.('Đang trích xuất nội dung file Word và thử gửi lại máy chủ...');
+      browserTextBackup = browserTextBackup || (await prepareDocxAsTextPayload());
       if (browserTextBackup) {
         const retryTextStart = await tryStartAsyncJob(buildPayload(browserTextBackup.payloadFiles));
         if (retryTextStart.ok) {
           jobId = retryTextStart.jobId;
         } else if (retryTextStart.jsonError) {
-          throw new Error(retryTextStart.jsonError);
+          throw new Error(
+            formatApiErrorText(retryTextStart.status, retryTextStart.jsonError, retryTextStart.isHtml)
+          );
         }
       }
     }
@@ -707,11 +876,12 @@ export async function parseMultipleFilesOnServer(params: {
         };
       }
       if (directResult.jsonError) {
-        throw new Error(directResult.jsonError);
+        throw new Error(
+          formatApiErrorText(directResult.status, directResult.jsonError, directResult.isHtml)
+        );
       }
 
-      // Final offline/static-host fallback: if we already extracted text from .docx/.txt in browser, build worksheet locally
-      if (!browserTextBackup && params.files.every((f) => f.kind === 'docx' || f.kind === 'txt')) {
+      if (!browserTextBackup && canTryLocalWord) {
         browserTextBackup = await prepareDocxAsTextPayload();
       }
       if (browserTextBackup?.combinedRawText) {
@@ -727,21 +897,7 @@ export async function parseMultipleFilesOnServer(params: {
         }
       }
 
-      if (startResult.status === 502 || startResult.status === 503 || startResult.status === 504) {
-        throw new Error(
-          'Máy chủ AI đang bận tạm thời. Phụ huynh vui lòng chờ 10 giây rồi bấm chuẩn hóa lại nhé!'
-        );
-      }
-
-      if (startResult.isHtml) {
-        throw new Error(
-          `Máy chủ đang trả về trang HTML thay vì API phân tích tài liệu (HTTP ${startResult.status}). Hãy tải lại trang (Ctrl+F5) hoặc cập nhật/Publish lại ứng dụng rồi thử lại nhé!`
-        );
-      }
-
-      throw new Error(
-        `Không thể kết nối máy chủ phân tích tài liệu (HTTP ${startResult.status || 'mạng'}). Phụ huynh hãy tải lại trang (Ctrl+F5) rồi thử lại nhé!`
-      );
+      throw new Error(formatApiErrorText(startResult.status, startResult.jsonError, startResult.isHtml));
     }
   }
 
@@ -768,16 +924,12 @@ export async function parseMultipleFilesOnServer(params: {
       });
 
       const statusRaw = await statusRes.text().catch(() => '');
-      const statusData = safeParseJson<{
-        status?: 'processing' | 'done' | 'error';
-        stage?: string;
-        worksheet?: ScannedWorksheet;
-        error?: string;
-      }>(statusRaw);
+      const statusData = safeParseJson<Record<string, unknown>>(statusRaw);
+      const statusErr = extractApiErrorMessage(statusData);
 
       if (statusRes.status === 404) {
         throw new Error(
-          statusData?.error ||
+          statusErr ||
             'Phiên phân tích không tồn tại hoặc máy chủ vừa khởi động lại. Vui lòng bấm chuẩn hóa lại nhé!'
         );
       }
@@ -786,7 +938,7 @@ export async function parseMultipleFilesOnServer(params: {
         consecutiveFailures += 1;
         if (consecutiveFailures >= 5) {
           throw new Error(
-            'Máy chủ AI đang bận hoặc kết nối bị gián đoạn. Phụ huynh vui lòng thử lại nhé!'
+            formatApiErrorText(statusRes.status, statusErr, /^\s*</.test(statusRaw))
           );
         }
         continue;
@@ -794,21 +946,22 @@ export async function parseMultipleFilesOnServer(params: {
 
       consecutiveFailures = 0;
 
-      if (statusData.stage) {
+      if (typeof statusData.stage === 'string' && statusData.stage) {
         params.onStage?.(statusData.stage);
       }
 
       if (statusData.status === 'done' && statusData.worksheet) {
+        const ws = statusData.worksheet as ScannedWorksheet;
         return {
-          ...statusData.worksheet,
-          sourceFileName: statusData.worksheet.sourceFileName || combinedFileNames,
+          ...ws,
+          sourceFileName: ws.sourceFileName || combinedFileNames,
           imageThumbnail: firstThumb,
         };
       }
 
       if (statusData.status === 'error') {
         throw new Error(
-          statusData.error || 'Không thể phân tích file tài liệu lúc này. Vui lòng thử lại!'
+          statusErr || 'Không thể phân tích file tài liệu lúc này. Vui lòng thử lại!'
         );
       }
     } catch (err) {

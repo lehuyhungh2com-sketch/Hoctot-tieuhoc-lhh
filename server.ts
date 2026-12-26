@@ -1841,12 +1841,151 @@ Quy tắc BẮT BUỘC:
     }
   }
 
+  interface PendingChunkUpload {
+    fileName: string;
+    mimeType: string;
+    chunks: Array<string | undefined>;
+    totalChunks: number;
+    receivedBytes: number;
+    createdAt: number;
+  }
+
+  const pendingUploads = new Map<string, PendingChunkUpload>();
+  const UPLOAD_CHUNK_TTL_MS = 10 * 60 * 1000;
+  const MAX_CHUNKED_FILE_BYTES = 25 * 1024 * 1024;
+
+  function pruneExpiredUploads() {
+    const now = Date.now();
+    for (const [id, entry] of pendingUploads.entries()) {
+      if (now - entry.createdAt > UPLOAD_CHUNK_TTL_MS) {
+        pendingUploads.delete(id);
+      }
+    }
+  }
+
+  function resolveBodyWithChunkedUploads(rawBody: Record<string, unknown>): Record<string, unknown> {
+    if (!Array.isArray(rawBody.files) || rawBody.files.length === 0) {
+      return rawBody;
+    }
+
+    const resolvedFiles = rawBody.files.map((item: unknown) => {
+      if (!item || typeof item !== 'object') return item;
+      const obj = item as Record<string, unknown>;
+      const uploadId = typeof obj.uploadId === 'string' ? obj.uploadId.trim() : '';
+      if (!uploadId) return item;
+
+      const entry = pendingUploads.get(uploadId);
+      if (!entry) {
+        throw new ParseInputValidationError(
+          400,
+          'Phiên tải tệp tạm đã hết hạn hoặc máy chủ vừa khởi động lại. Phụ huynh vui lòng bấm chuẩn hóa lại nhé!'
+        );
+      }
+
+      const missingIdx = entry.chunks.findIndex((c) => typeof c !== 'string');
+      if (missingIdx !== -1 || entry.chunks.length !== entry.totalChunks) {
+        throw new ParseInputValidationError(
+          400,
+          `Tệp tải lên chưa đủ phần dữ liệu (thiếu phần ${missingIdx + 1}/${entry.totalChunks}). Vui lòng thử lại!`
+        );
+      }
+
+      const fullData = entry.chunks.join('');
+      pendingUploads.delete(uploadId);
+
+      return {
+        fileBase64: fullData,
+        fileName: (typeof obj.fileName === 'string' && obj.fileName.trim()) || entry.fileName,
+        mimeType: (typeof obj.mimeType === 'string' && obj.mimeType.trim()) || entry.mimeType,
+      };
+    });
+
+    return {
+      ...rawBody,
+      files: resolvedFiles,
+    };
+  }
+
+  // 6.0 Chunked Upload Endpoint (bypasses strict proxy body-size limits for PDFs/Word/multi-page photos)
+  app.post('/api/ai/parse-file/upload-chunk', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      pruneExpiredUploads();
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const uploadId = typeof body.uploadId === 'string' ? body.uploadId.trim() : '';
+      const fileName = typeof body.fileName === 'string' ? body.fileName.trim().slice(0, 140) : 'tai-lieu';
+      const mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim().slice(0, 120) : '';
+      const chunkIndex = Number(body.chunkIndex);
+      const totalChunks = Number(body.totalChunks);
+      const chunkData = typeof body.chunkData === 'string' ? body.chunkData : '';
+
+      if (!/^[a-zA-Z0-9_-]{8,80}$/.test(uploadId)) {
+        return res.status(400).json({ error: 'Mã phiên tải tệp không hợp lệ.' });
+      }
+      if (
+        !Number.isInteger(totalChunks) ||
+        totalChunks < 1 ||
+        totalChunks > 120 ||
+        !Number.isInteger(chunkIndex) ||
+        chunkIndex < 0 ||
+        chunkIndex >= totalChunks
+      ) {
+        return res.status(400).json({ error: 'Thông tin phân mảnh tệp tải lên không hợp lệ.' });
+      }
+      if (!chunkData || chunkData.length > 1_000_000) {
+        return res.status(400).json({ error: 'Kích thước mảnh tệp không hợp lệ.' });
+      }
+
+      let entry = pendingUploads.get(uploadId);
+      if (!entry) {
+        entry = {
+          fileName,
+          mimeType,
+          chunks: new Array(totalChunks).fill(undefined),
+          totalChunks,
+          receivedBytes: 0,
+          createdAt: Date.now(),
+        };
+        pendingUploads.set(uploadId, entry);
+      } else if (entry.totalChunks !== totalChunks) {
+        return res.status(400).json({ error: 'Số lượng mảnh tệp không khớp.' });
+      }
+
+      const prevLen = typeof entry.chunks[chunkIndex] === 'string' ? entry.chunks[chunkIndex]!.length : 0;
+      const nextBytes = entry.receivedBytes - prevLen + chunkData.length;
+      if (nextBytes > MAX_CHUNKED_FILE_BYTES) {
+        pendingUploads.delete(uploadId);
+        return res.status(413).json({
+          error: 'Dung lượng tệp tải lên vượt quá giới hạn 15MB. Phụ huynh hãy tách bớt trang hoặc nén nhẹ hơn nhé!',
+        });
+      }
+
+      entry.chunks[chunkIndex] = chunkData;
+      entry.receivedBytes = nextBytes;
+      entry.createdAt = Date.now();
+
+      const receivedCount = entry.chunks.filter((c) => typeof c === 'string').length;
+      return res.json({
+        ok: true,
+        uploadId,
+        chunkIndex,
+        received: receivedCount,
+        totalChunks,
+      });
+    } catch (err) {
+      console.error('[upload-chunk] Error:', err);
+      return res.status(500).json({ error: 'Không thể lưu mảnh tệp tạm thời. Vui lòng thử lại!' });
+    }
+  });
+
   // 6a. Start Async Parse Job (returns immediately in <100ms, never hits proxy HTTP timeout)
   app.post('/api/ai/parse-file/start', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
       pruneExpiredParseJobs();
-      const prepared = await prepareParseInput((req.body ?? {}) as Record<string, unknown>);
+      pruneExpiredUploads();
+      const resolvedBody = resolveBodyWithChunkedUploads((req.body ?? {}) as Record<string, unknown>);
+      const prepared = await prepareParseInput(resolvedBody);
       const jobId = `pj-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
       parseJobs.set(jobId, {
@@ -1933,7 +2072,9 @@ Quy tắc BẮT BUỘC:
   // 6c. Direct synchronous endpoint (kept for backward compatibility)
   app.post('/api/ai/parse-file', async (req: Request, res: Response) => {
     try {
-      const prepared = await prepareParseInput((req.body ?? {}) as Record<string, unknown>);
+      pruneExpiredUploads();
+      const resolvedBody = resolveBodyWithChunkedUploads((req.body ?? {}) as Record<string, unknown>);
+      const prepared = await prepareParseInput(resolvedBody);
       const worksheet = await executeParseJob(prepared);
       return res.json({ worksheet });
     } catch (err) {
